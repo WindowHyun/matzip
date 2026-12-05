@@ -1,0 +1,33 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+
+    // 맛집: 누구나 읽기, 로그인(익명 포함)한 사용자만 쓰기
+    match /places/{placeId} {
+      allow read: if true;
+      allow create: if signedIn()
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 100
+        && request.resource.data.cat in ['noodle', 'rice', 'etc']
+        && request.resource.data.lat is number && request.resource.data.lng is number;
+      allow update: if signedIn()
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 100
+        && request.resource.data.cat in ['noodle', 'rice', 'etc'];
+      allow delete: if signedIn();
+    }
+
+    // 별점: 누구나 읽기(평균 계산용), 본인 문서(placeId_uid)만 쓰기, 1~5점
+    match /ratings/{ratingId} {
+      allow read: if true;
+      allow create, update: if signedIn()
+        && ratingId == request.resource.data.place_id + '_' + request.auth.uid
+        && request.resource.data.user_id == request.auth.uid
+        && request.resource.data.score is int
+        && request.resource.data.score >= 1 && request.resource.data.score <= 5;
+      allow delete: if false;
+    }
+  }
+}

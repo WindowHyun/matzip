@@ -28,7 +28,7 @@ self.addEventListener('fetch', e => {
   const req = e.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
-  // 외부(네이버·Supabase·CDN)는 항상 네트워크 — 캐시하지 않음
+  // 외부(네이버·Firebase·CDN)는 항상 네트워크 — 캐시하지 않음
   if (url.origin !== self.location.origin) return;
   // 같은 오리진: 네트워크 우선, 실패 시 캐시 폴백
   e.respondWith(

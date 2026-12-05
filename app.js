@@ -1,12 +1,27 @@
-import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js';
+import { getAuth, signInAnonymously } from 'https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js';
+import {
+  getFirestore, collection, doc, getDocs, setDoc, updateDoc, deleteDoc, query, orderBy, onSnapshot
+} from 'https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js';
 
 // ─────────────────────────────────────────────
 // 설정
 // ─────────────────────────────────────────────
-const SUPABASE_URL = 'https://kvxprsqdqiazxpcdhfiu.supabase.co';
-const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imt2eHByc3FkcWlhenhwY2RoZml1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODE3NzA2MzQsImV4cCI6MjA5NzM0NjYzNH0.1FYKu070t22fYIzJa_nx3oFrSugGiOu_VEWSOpvWpFY';
+// Firebase 콘솔 → 프로젝트 설정 → 내 앱(웹) 에서 복사한 값을 넣어주세요.
+// (웹 공개용 설정값이라 코드에 포함돼도 안전합니다. 접근 제어는 firestore.rules가 담당)
+const FIREBASE_CONFIG = {
+  apiKey: 'YOUR_API_KEY',
+  authDomain: 'YOUR_PROJECT_ID.firebaseapp.com',
+  projectId: 'YOUR_PROJECT_ID',
+  appId: 'YOUR_APP_ID',
+};
 
-const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+const fbApp = initializeApp(FIREBASE_CONFIG);
+const auth = getAuth(fbApp);
+const db = getFirestore(fbApp);
+
+// Firestore 호출 결과를 { error } 형태로 통일 (throw 대신)
+const dbTry = p => Promise.resolve(p).then(() => ({ error: null }), error => ({ error }));
 
 // ─────────────────────────────────────────────
 // 태그 시스템
@@ -22,7 +37,7 @@ const TAGS = [
 const TAG_LABEL = Object.fromEntries(TAGS.map(t => [t.id, t.label]));
 
 // ─────────────────────────────────────────────
-// 기본 데이터 (Supabase 로드 실패 시 폴백)
+// 기본 데이터 (DB 로드 실패 시 폴백)
 // ─────────────────────────────────────────────
 const DEFAULT_PLACES = [
   { id:'d1', cat:'noodle', name:'후암 쌀국수', menu:'소고기 쌀국수 9,500원', comment:'후암동 / 완자도 넣어줌 맛있음 / 매운 쌀국수 9,500원', lat:37.5482103, lng:126.9758541, tags:[], added_by:'기본데이터' },
@@ -34,6 +49,7 @@ const DEFAULT_PLACES = [
 let places = [];
 let summaries = {};     // place_id → { average, count }
 let myRatings = {};     // place_id → score
+let ratingDocs = {};    // 문서ID(placeId_uid) → { place_id, user_id, score } — 평균은 클라이언트에서 계산
 let currentUserId = null;
 let nickname = localStorage.getItem('matzip_nickname') || '';
 let readOnly = false;
@@ -373,15 +389,13 @@ async function setRating(id, n) {
   const starsEl = document.getElementById(`stars-${id}`);
   if (starsEl) starsEl.querySelectorAll('.star').forEach(s => s.classList.toggle('on', parseInt(s.dataset.n) <= n));
 
-  const { error } = await supabase.from('ratings').upsert(
-    { place_id: id, user_id: currentUserId, score: n },
-    { onConflict: 'place_id,user_id' }
-  );
+  const rid = `${id}_${currentUserId}`;
+  const ratingData = { place_id: id, user_id: currentUserId, score: n, updated_at: new Date().toISOString() };
+  const { error } = await dbTry(setDoc(doc(db, 'ratings', rid), ratingData));
   if (error) { toast('별점 저장 실패'); console.error(error); return; }
 
-  const { data } = await supabase.from('rating_summary')
-    .select('average, count').eq('place_id', id).maybeSingle();
-  summaries[id] = data ? { average: Number(data.average), count: data.count } : { average: n, count: 1 };
+  ratingDocs[rid] = { place_id: id, user_id: currentUserId, score: n };
+  recomputeSummary(id);
   refreshRatingUI(id);
   toast('별점 저장됨 ⭐');
 }
@@ -441,7 +455,7 @@ async function confirmDelete() {
   const id = pendingDeleteId;
   if (!id) return;
   cancelDelete();
-  const { error } = await supabase.from('places').delete().eq('id', id);
+  const { error } = await dbTry(deleteDoc(doc(db, 'places', id)));
   if (error) { toast('삭제 실패'); console.error(error); return; }
   places = places.filter(p => p.id !== id);
   removePlaceFromUI(id);
@@ -483,8 +497,7 @@ async function confirmDrag() {
     if (place) {
       place.lat = pos.lat();
       place.lng = pos.lng();
-      const { error } = await supabase.from('places')
-        .update({ lat: place.lat, lng: place.lng }).eq('id', savedId);
+      const { error } = await dbTry(updateDoc(doc(db, 'places', savedId), { lat: place.lat, lng: place.lng }));
       if (error) { toast('위치 저장 실패'); console.error(error); }
       else toast('위치 저장됨 📍');
     }
@@ -753,7 +766,7 @@ async function submitEdit() {
   if (readOnly) { toast('정보 수정은 로그인(익명) 활성화 후 가능해요'); return; }
 
   const patch = { name, cat, menu, comment, tags: selectedTags.slice() };
-  const { error } = await supabase.from('places').update(patch).eq('id', id);
+  const { error } = await dbTry(updateDoc(doc(db, 'places', id), patch));
   if (error) { alert('수정 실패: ' + error.message); return; }
 
   Object.assign(p, patch);
@@ -827,10 +840,10 @@ async function submitAdd() {
     id: 'u' + Date.now(),
     name, cat, lat: pickedLat, lng: pickedLng, menu, comment,
     tags: selectedTags.slice(), added_by: nickname || '익명',
-    created_at: new Date().toISOString()   // 최신순 정렬용 (DB에도 동일 기본값)
+    created_at: new Date().toISOString()   // 최신순 정렬용 (ISO 문자열)
   };
 
-  const { error } = await supabase.from('places').insert(newPlace);
+  const { error } = await dbTry(setDoc(doc(db, 'places', newPlace.id), newPlace));
   if (error) { alert('추가 실패: ' + error.message); return; }
 
   upsertLocalPlace(newPlace);
@@ -1483,22 +1496,51 @@ function upsertLocalPlace(p) {
 }
 
 async function loadPlaces() {
-  const { data, error } = await supabase.from('places').select('*').order('created_at', { ascending: true });
-  if (error || !data) { console.error('places load error', error); if (!places.length) places = JSON.parse(JSON.stringify(DEFAULT_PLACES)); return; }
-  places = data;
+  try {
+    const snap = await getDocs(query(collection(db, 'places'), orderBy('created_at', 'asc')));
+    places = snap.docs.map(d => ({ ...d.data(), id: d.id }));
+  } catch (error) {
+    console.error('places load error', error);
+    if (!places.length) places = JSON.parse(JSON.stringify(DEFAULT_PLACES));
+  }
+}
+
+// 평균·개수는 DB에 저장하지 않고 ratings 문서에서 클라이언트가 계산
+function recomputeSummary(placeId) {
+  let sum = 0, count = 0;
+  for (const r of Object.values(ratingDocs)) {
+    if (r.place_id === placeId) { sum += Number(r.score) || 0; count++; }
+  }
+  if (count) summaries[placeId] = { average: sum / count, count };
+  else delete summaries[placeId];
+}
+
+function rebuildSummaries() {
+  const agg = {};
+  for (const r of Object.values(ratingDocs)) {
+    const a = agg[r.place_id] || (agg[r.place_id] = { sum: 0, count: 0 });
+    a.sum += Number(r.score) || 0; a.count++;
+  }
+  summaries = {};
+  for (const [pid, a] of Object.entries(agg)) summaries[pid] = { average: a.sum / a.count, count: a.count };
+}
+
+function rebuildMyRatings() {
+  myRatings = {};
+  if (!currentUserId) return;
+  for (const r of Object.values(ratingDocs)) {
+    if (r.user_id === currentUserId) myRatings[r.place_id] = r.score;
+  }
 }
 
 async function loadSummaries() {
-  const { data } = await supabase.from('rating_summary').select('place_id, average, count');
-  summaries = {};
-  (data || []).forEach(s => { summaries[s.place_id] = { average: Number(s.average), count: s.count }; });
-}
-
-async function loadMyRatings() {
-  if (!currentUserId) { myRatings = {}; return; }
-  const { data } = await supabase.from('ratings').select('place_id, score').eq('user_id', currentUserId);
-  myRatings = {};
-  (data || []).forEach(r => { myRatings[r.place_id] = r.score; });
+  ratingDocs = {};
+  try {
+    const snap = await getDocs(collection(db, 'ratings'));
+    snap.forEach(d => { ratingDocs[d.id] = d.data(); });
+  } catch (error) { console.error('ratings load error', error); }
+  rebuildSummaries();
+  rebuildMyRatings();   // 로그인이 먼저 끝났다면 내 별점도 여기서 채움
 }
 
 // ─────────────────────────────────────────────
@@ -1523,41 +1565,51 @@ function onPlacesChange(payload) {
   }
 }
 
-// 같은 맛집에 별점이 연달아 들어와도 summary 조회는 place당 1회로 디바운스
-const ratingRefreshTimers = {};
+// payload: { eventType, new:{id,...}, old:{id} } — 별점 문서 변경을 로컬 상태에 반영
 function onRatingsChange(payload) {
+  const ev = payload.eventType || payload.type;
   const row = payload.new || payload.old;
   const placeId = row && row.place_id;
-  if (!placeId) return;
-  if (payload.new && payload.new.user_id === currentUserId) myRatings[placeId] = payload.new.score;
-  clearTimeout(ratingRefreshTimers[placeId]);
-  ratingRefreshTimers[placeId] = setTimeout(async () => {
-    delete ratingRefreshTimers[placeId];
-    const { data } = await supabase.from('rating_summary')
-      .select('average, count').eq('place_id', placeId).maybeSingle();
-    if (data) summaries[placeId] = { average: Number(data.average), count: data.count };
-    else delete summaries[placeId];
-    refreshRatingUI(placeId);
-  }, 300);
+  const rid = row && row.id;
+  if (!placeId || !rid) return;
+  if (ev === 'DELETE') delete ratingDocs[rid];
+  else ratingDocs[rid] = { place_id: row.place_id, user_id: row.user_id, score: row.score };
+  if (ev !== 'DELETE' && row.user_id === currentUserId) myRatings[placeId] = row.score;
+  else if (ev === 'DELETE' && row.user_id === currentUserId) delete myRatings[placeId];
+  recomputeSummary(placeId);
+  refreshRatingUI(placeId);
 }
 
+const FS_EVENT = { added: 'INSERT', modified: 'UPDATE', removed: 'DELETE' };
+
 function subscribeRealtime() {
-  supabase.channel('matzip-realtime')
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'places' }, onPlacesChange)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'ratings' }, onRatingsChange)
-    .subscribe();
+  // 첫 스냅샷은 loadPlaces/loadSummaries가 이미 반영한 전체 상태이므로 건너뜀
+  let firstPlaces = true, firstRatings = true;
+  onSnapshot(query(collection(db, 'places'), orderBy('created_at', 'asc')), snap => {
+    if (firstPlaces) { firstPlaces = false; return; }
+    snap.docChanges().forEach(ch => {
+      const row = { ...ch.doc.data(), id: ch.doc.id };
+      onPlacesChange({ eventType: FS_EVENT[ch.type], new: ch.type === 'removed' ? null : row, old: { id: ch.doc.id } });
+    });
+  }, e => console.warn('places 실시간 구독 오류', e));
+
+  onSnapshot(collection(db, 'ratings'), snap => {
+    if (firstRatings) { firstRatings = false; return; }
+    snap.docChanges().forEach(ch => {
+      const row = { ...ch.doc.data(), id: ch.doc.id };
+      onRatingsChange({ eventType: FS_EVENT[ch.type], new: ch.type === 'removed' ? null : row, old: row });
+    });
+  }, e => console.warn('ratings 실시간 구독 오류', e));
 }
 
 // ─────────────────────────────────────────────
 // 익명 로그인
 // ─────────────────────────────────────────────
 async function signIn() {
-  const { data: { user } } = await supabase.auth.getUser();
-  if (user) { currentUserId = user.id; return; }
-  const { error } = await supabase.auth.signInAnonymously();
-  if (error) throw error;
-  const { data: { user: u2 } } = await supabase.auth.getUser();
-  currentUserId = u2?.id || null;
+  await auth.authStateReady();           // 저장된 세션 복원 대기
+  if (auth.currentUser) { currentUserId = auth.currentUser.uid; return; }
+  const cred = await signInAnonymously(auth);
+  currentUserId = cred.user?.uid || null;
   if (!currentUserId) readOnly = true;
 }
 
@@ -1599,10 +1651,10 @@ async function init() {
   try { await signIn(); }
   catch (e) { console.warn('익명 로그인 실패 — 읽기 전용 모드', e); readOnly = true; toast('읽기 전용 모드 (익명 로그인 비활성)'); }
 
-  // 4) 내 별점은 로그인 후 별도 로드 (열려 있는 팝업만 갱신)
-  loadMyRatings().then(() => { if (openPlaceId) refreshRatingUI(openPlaceId); });
-
+  // 4) 데이터까지 준비되면 내 별점 반영 (열려 있는 팝업만 갱신)
   await dataPromise;
+  rebuildMyRatings();
+  if (openPlaceId) refreshRatingUI(openPlaceId);
   subscribeRealtime();
 
   // 공유 딥링크 (?place=id)

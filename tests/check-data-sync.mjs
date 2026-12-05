@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// 프론트(app.js/index.html)에 노출되는 데이터·설정과 Supabase DB 데이터의 정합성 검사
-// - 시크릿 불필요: anon key는 클라이언트 공개용이라 app.js에서 그대로 추출해 사용
+// 프론트(app.js/index.html)에 노출되는 데이터·설정과 Firestore 데이터의 정합성 검사
+// - 시크릿 불필요: Firebase 웹 설정은 공개용이고, places/ratings는 규칙상 공개 읽기라 REST로 조회
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,9 +17,38 @@ function warn(msg) { console.log(`::warning::${msg}`); }
 const cap = arr => arr.slice(0, 5).join(', ') + (arr.length > 5 ? ` 외 ${arr.length - 5}건` : '');
 
 // ── 1. 프론트 상수 추출 ─────────────────────────
-const SUPABASE_URL = app.match(/const SUPABASE_URL = '([^']+)'/)?.[1];
-const ANON_KEY = app.match(/const SUPABASE_ANON_KEY = '([^']+)'/)?.[1];
-check('app.js에서 Supabase URL/키 추출', SUPABASE_URL && ANON_KEY, SUPABASE_URL || '');
+const API_KEY = app.match(/apiKey: '([^']+)'/)?.[1];
+const PROJECT_ID = app.match(/projectId: '([^']+)'/)?.[1];
+const CONFIGURED = !!API_KEY && !!PROJECT_ID && !/^YOUR_/.test(API_KEY) && !/^YOUR_/.test(PROJECT_ID);
+check('app.js에 Firebase 설정(apiKey/projectId) 입력됨', CONFIGURED, PROJECT_ID || '');
+const FS_BASE = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents`;
+
+// Firestore REST의 typed value → 일반 JS 값
+function fromValue(v) {
+  if ('stringValue' in v) return v.stringValue;
+  if ('integerValue' in v) return Number(v.integerValue);
+  if ('doubleValue' in v) return v.doubleValue;
+  if ('booleanValue' in v) return v.booleanValue;
+  if ('timestampValue' in v) return v.timestampValue;
+  if ('nullValue' in v) return null;
+  if ('arrayValue' in v) return (v.arrayValue.values || []).map(fromValue);
+  if ('mapValue' in v) return Object.fromEntries(Object.entries(v.mapValue.fields || {}).map(([k, x]) => [k, fromValue(x)]));
+  return undefined;
+}
+async function listDocs(col) {
+  const out = [];
+  let token = '';
+  do {
+    const url = `${FS_BASE}/${col}?pageSize=300&key=${API_KEY}${token ? `&pageToken=${encodeURIComponent(token)}` : ''}`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const j = await res.json();
+    for (const d of j.documents || [])
+      out.push({ id: d.name.split('/').pop(), ...Object.fromEntries(Object.entries(d.fields || {}).map(([k, v]) => [k, fromValue(v)])) });
+    token = j.nextPageToken || '';
+  } while (token);
+  return out;
+}
 
 const tagsSrc = app.match(/const TAGS = \[([\s\S]*?)\];/)?.[1] ?? '';
 const TAG_IDS = new Set([...tagsSrc.matchAll(/id: '([a-z0-9]+)'/g)].map(m => m[1]));
@@ -35,31 +64,28 @@ try {
 } catch (e) { /* check에서 처리 */ }
 check('오프라인 폴백(DEFAULT_PLACES) 파싱', DEFAULT_PLACES.length > 0, `${DEFAULT_PLACES.length}곳`);
 
-// ── 2. DB 조회 (RLS 공개 읽기 = 프론트가 보는 것과 동일한 경로) ──
+// ── 2. DB 조회 (공개 읽기 = 프론트가 보는 것과 동일한 경로) ──
 let rows = [];
 let dbOk = false;
-try {
-  const res = await fetch(
-    `${SUPABASE_URL}/rest/v1/places?select=id,name,cat,lat,lng,menu,comment,tags&order=id`,
-    { headers: { apikey: ANON_KEY, Authorization: `Bearer ${ANON_KEY}` }, signal: AbortSignal.timeout(15000) }
-  );
-  dbOk = res.ok;
-  check('DB places 조회 (anon 읽기)', res.ok, `HTTP ${res.status}`);
-  if (res.ok) rows = await res.json();
-} catch (e) {
-  check('DB places 조회 (anon 읽기)', false, String(e.message || e));
-}
-check('DB에 맛집 데이터 존재', rows.length > 0, `${rows.length}곳`);
+if (CONFIGURED) {
+  try {
+    rows = (await listDocs('places')).sort((x, y) => String(x.id).localeCompare(String(y.id)));
+    dbOk = true;
+    check('DB places 조회 (공개 읽기)', true, `${rows.length}곳`);
+  } catch (e) {
+    check('DB places 조회 (공개 읽기)', false, String(e.message || e));
+  }
+  check('DB에 맛집 데이터 존재', rows.length > 0, `${rows.length}곳`);
 
-// rating_summary 뷰 (프론트 별점 표시 경로)
-try {
-  const res = await fetch(
-    `${SUPABASE_URL}/rest/v1/rating_summary?select=place_id&limit=1`,
-    { headers: { apikey: ANON_KEY, Authorization: `Bearer ${ANON_KEY}` }, signal: AbortSignal.timeout(15000) }
-  );
-  check('DB rating_summary 뷰 조회', res.ok, `HTTP ${res.status}`);
-} catch (e) {
-  check('DB rating_summary 뷰 조회', false, String(e.message || e));
+  // ratings 컬렉션 (프론트 별점 평균 계산 경로)
+  try {
+    const ratings = await listDocs('ratings');
+    check('DB ratings 조회', true, `${ratings.length}건`);
+    const bad = ratings.filter(r => !(Number.isInteger(r.score) && r.score >= 1 && r.score <= 5) || r.id !== `${r.place_id}_${r.user_id}`);
+    check('ratings 문서 형식(score 1~5, ID=placeId_uid)', bad.length === 0, cap(bad.map(r => r.id)));
+  } catch (e) {
+    check('DB ratings 조회', false, String(e.message || e));
+  }
 }
 
 // ── 3. DB 데이터가 프론트에서 온전히 렌더 가능한지 ──
@@ -97,9 +123,9 @@ try {
   const live = await fetch('https://windowhyun.github.io/matzip/app.js', { signal: AbortSignal.timeout(15000) });
   if (live.ok) {
     const t = await live.text();
-    const liveUrl = t.match(/const SUPABASE_URL = '([^']+)'/)?.[1];
-    if (liveUrl === SUPABASE_URL) console.log('ℹ️  배포 사이트의 Supabase 설정 일치 확인');
-    else warn(`배포된 app.js의 SUPABASE_URL(${liveUrl})이 저장소와 다릅니다 — 배포 지연이거나 미배포`);
+    const liveProject = t.match(/projectId: '([^']+)'/)?.[1];
+    if (liveProject === PROJECT_ID) console.log('ℹ️  배포 사이트의 Firebase 설정 일치 확인');
+    else warn(`배포된 app.js의 projectId(${liveProject})가 저장소와 다릅니다 — 배포 지연이거나 미배포`);
   } else warn(`배포 사이트 확인 불가 (HTTP ${live.status})`);
 } catch (e) { warn(`배포 사이트 확인 실패: ${e.message}`); }
 
