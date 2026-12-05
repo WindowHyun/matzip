@@ -32,6 +32,7 @@ curl "$SUPABASE_URL/rest/v1/places?select=*" -H "apikey: $ANON_KEY" -H "Authoriz
 # ratings는 대시보드 Table Editor → Export → JSON 으로 받아 ratings.json 으로 저장
 
 npm i firebase-admin
+# (간편) 파일 없이 Supabase에서 바로: SUPABASE_URL=... SUPABASE_ANON_KEY=... node tools/migrate-supabase-to-firestore.mjs --from-supabase
 export GOOGLE_APPLICATION_CREDENTIALS=/path/to/serviceAccount.json   # 비밀키: 절대 커밋 금지
 node tools/migrate-supabase-to-firestore.mjs --places places.json --ratings ratings.json --dry-run
 node tools/migrate-supabase-to-firestore.mjs --places places.json --ratings ratings.json
