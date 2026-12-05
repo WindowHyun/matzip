@@ -10,10 +10,10 @@ import {
 // Firebase 콘솔 → 프로젝트 설정 → 내 앱(웹) 에서 복사한 값을 넣어주세요.
 // (웹 공개용 설정값이라 코드에 포함돼도 안전합니다. 접근 제어는 firestore.rules가 담당)
 const FIREBASE_CONFIG = {
-  apiKey: 'YOUR_API_KEY',
-  authDomain: 'YOUR_PROJECT_ID.firebaseapp.com',
-  projectId: 'YOUR_PROJECT_ID',
-  appId: 'YOUR_APP_ID',
+  apiKey: 'AIzaSyBodQPcy936rXpxpGQVAOLHfJKKPdo-ZIU',
+  authDomain: 'fleet-bongo-464415-b7.firebaseapp.com',
+  projectId: 'fleet-bongo-464415-b7',
+  appId: '1:219613113259:web:bb82f471e62cf0730a80ee',
 };
 
 const fbApp = initializeApp(FIREBASE_CONFIG);
