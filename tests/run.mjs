@@ -24,39 +24,34 @@ const PLACES = [
   { id:'d1', cat:'noodle', name:'후암 쌀국수', menu:'쌀국수 9,500원', comment:'맛있음', lat:37.5485, lng:126.9759, tags:['solo'], added_by:'기본', created_at:'2026-01-01' },
   { id:'x1', cat:'rice', name:'<img src=x onerror="window.__xss=1">', menu:'<b>menu</b>', comment:'<svg onload="window.__xss=2">', lat:37.5400, lng:126.9800, tags:[], added_by:'<i>n</i>', created_at:'2026-01-02' }
 ];
-const SUMS = [ { place_id:'d1', average:4.5, count:2 } ];
+// 평균은 클라이언트가 ratings 문서에서 계산 → d1: 4점·5점 두 건 = 평균 4.5 / 2명
+const RATINGS = [
+  { id:'d1_other1', place_id:'d1', user_id:'other1', score:4 },
+  { id:'d1_other2', place_id:'d1', user_id:'other2', score:5 }
+];
 
-const MOCK_SUPABASE = `
-const PLACES = ${JSON.stringify(PLACES)};
-const SUMS = ${JSON.stringify(SUMS)};
-export function createClient() {
-  function builder(table) {
-    const b = {
-      select(){ return b; }, order(){ return b; }, eq(){ return b; },
-      insert(){ return Promise.resolve({ data:null, error:null }); },
-      update(){ return b; }, delete(){ return b; },
-      upsert(){ return Promise.resolve({ data:null, error:null }); },
-      maybeSingle(){ return Promise.resolve({ data: table==='rating_summary' ? { average:4.5, count:2 } : null, error:null }); },
-      single(){ return Promise.resolve({ data:null, error:null }); },
-      then(res, rej){
-        let data = null;
-        if (table==='places') data = PLACES;
-        else if (table==='rating_summary') data = SUMS;
-        else if (table==='ratings') data = [];
-        return Promise.resolve({ data, error:null }).then(res, rej);
-      }
-    };
-    return b;
-  }
-  return {
-    from: builder,
-    auth: {
-      getUser: () => Promise.resolve({ data: { user: { id:'u-test' } } }),
-      signInAnonymously: () => Promise.resolve({ data: { user: { id:'u-test' } }, error:null })
-    },
-    channel: () => { const ch = { on: () => ch, subscribe: () => ch }; return ch; }
-  };
+// Firebase SDK(CDN) 모킹 — app/auth/firestore 세 모듈
+const MOCK_FB_APP = `export function initializeApp(){ return {}; }`;
+const MOCK_FB_AUTH = `
+export function getAuth(){ return { currentUser:null, authStateReady: () => Promise.resolve() }; }
+export function signInAnonymously(a){ a.currentUser = { uid:'u-test' }; return Promise.resolve({ user:{ uid:'u-test' } }); }
+`;
+const MOCK_FB_FIRESTORE = `
+const DATA = { places: ${JSON.stringify(PLACES)}, ratings: ${JSON.stringify(RATINGS)} };
+window.__fbWrites = [];
+export function getFirestore(){ return {}; }
+export function collection(db, name){ return { __col:name }; }
+export function doc(db, col, id){ return { __col:col, id }; }
+export function query(c){ return c; }
+export function orderBy(){ return {}; }
+export function getDocs(c){
+  const docs = (DATA[c.__col] || []).map(({ id, ...rest }) => ({ id, data: () => rest }));
+  return Promise.resolve({ docs, forEach: f => docs.forEach(f) });
 }
+export function setDoc(ref, data){ window.__fbWrites.push({ op:'set', col:ref.__col, id:ref.id, data }); return Promise.resolve(); }
+export function updateDoc(ref, data){ window.__fbWrites.push({ op:'update', col:ref.__col, id:ref.id, data }); return Promise.resolve(); }
+export function deleteDoc(ref){ window.__fbWrites.push({ op:'delete', col:ref.__col, id:ref.id }); return Promise.resolve(); }
+export function onSnapshot(){ return () => {}; }
 `;
 
 const NAVER_STUB = () => {
@@ -101,8 +96,10 @@ await page.route('**/*', route => {
   const url = route.request().url();
   const H = { 'Access-Control-Allow-Origin':'*' };
   if (url.startsWith(BASE)) return route.continue();
-  if (url.includes('supabase-js'))
-    return route.fulfill({ status:200, headers:{...H,'content-type':'application/javascript'}, body: MOCK_SUPABASE });
+  const JS = { ...H, 'content-type':'application/javascript' };
+  if (url.includes('firebase-app.js'))       return route.fulfill({ status:200, headers:JS, body: MOCK_FB_APP });
+  if (url.includes('firebase-auth.js'))      return route.fulfill({ status:200, headers:JS, body: MOCK_FB_AUTH });
+  if (url.includes('firebase-firestore.js')) return route.fulfill({ status:200, headers:JS, body: MOCK_FB_FIRESTORE });
   if (url.includes('oapi.map.naver.com') || url.includes('jsdelivr') || url.includes('cloudflare'))
     return route.fulfill({ status:200, headers:{...H,'content-type':'application/javascript'}, body: '' });
   if (url.includes('fonts.googleapis.com') || url.includes('fonts.gstatic.com'))
@@ -244,6 +241,19 @@ await page.click('#iw-test .star[data-n="4"]');
 await page.waitForTimeout(120);
 const starsOn = await page.evaluate(() => document.querySelectorAll('#iw-test #stars-d1 .star.on').length);
 ok('이벤트 위임 별점 클릭(4점)', starsOn === 4, `on=${starsOn}`);
+
+// Firebase: 별점 문서 저장(placeId_uid) + 클라이언트 평균 계산
+const rateW = await page.evaluate(() => window.__fbWrites.filter(w => w.col === 'ratings'));
+ok('별점 → ratings/{placeId_uid} 문서 저장', rateW.length === 1 && rateW[0].id === 'd1_u-test' && rateW[0].data.score === 4 && rateW[0].data.user_id === 'u-test', JSON.stringify(rateW[0]));
+const sumAfter = await page.evaluate(() => window.__matzip.summaries['d1']);
+ok('평균 클라이언트 계산 (4+5+4)/3, 3명', sumAfter && sumAfter.count === 3 && Math.abs(sumAfter.average - 13/3) < 1e-9, JSON.stringify(sumAfter));
+// 실시간: 다른 사용자의 별점 변경이 평균에 증분 반영
+await page.evaluate(() => window.__matzip.onRatingsChange({ eventType:'UPDATE', new:{ id:'d1_other1', place_id:'d1', user_id:'other1', score:1 }, old:{ id:'d1_other1', place_id:'d1', user_id:'other1' } }));
+const sumRt = await page.evaluate(() => window.__matzip.summaries['d1']);
+ok('실시간 별점 변경 반영 (1+5+4)/3', sumRt && sumRt.count === 3 && Math.abs(sumRt.average - 10/3) < 1e-9, JSON.stringify(sumRt));
+await page.evaluate(() => window.__matzip.onRatingsChange({ eventType:'DELETE', new:null, old:{ id:'d1_other1', place_id:'d1', user_id:'other1' } }));
+const sumDel = await page.evaluate(() => window.__matzip.summaries['d1']);
+ok('실시간 별점 삭제 반영 (5+4)/2', sumDel && sumDel.count === 2 && Math.abs(sumDel.average - 4.5) < 1e-9, JSON.stringify(sumDel));
 
 // IW 더보기(⋯) 토글
 const moreHiddenBefore = await page.evaluate(() => document.querySelector('#iw-test .iw-more').style.display === 'none');
