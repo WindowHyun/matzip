@@ -38,7 +38,7 @@
     </div>
     <div class="header-right">
       <button class="rec-btn" onclick="openRecommendModal()">🎲 추천</button>
-      <button class="add-btn" onclick="openAddModal()">＋ 맛집 추가</button>
+      <button class="add-btn" onclick="openAddModal()" aria-label="맛집 추가"><span>＋ <span class="lbl-long">맛집 </span>추가</span></button>
       <button class="icon-btn" id="settings-btn" onclick="toggleMenu()" aria-label="설정 메뉴" aria-haspopup="true">⚙️</button>
     </div>
   </header>
@@ -53,10 +53,12 @@
   <input type="file" id="import-file" accept="application/json" style="display:none" onchange="importData(this)" />
 
   <div class="filters">
-    <button class="filter-btn all active" onclick="filterMarkers('all')">🗂 전체</button>
-    <button class="filter-btn noodle" onclick="filterMarkers('noodle')">🍜 면류</button>
-    <button class="filter-btn rice"   onclick="filterMarkers('rice')">🍚 밥류+a</button>
-    <button class="filter-btn etc"    onclick="filterMarkers('etc')">🎪 기타</button>
+    <div class="cat-chips">
+      <button class="filter-btn all active" onclick="filterMarkers('all')">🗂 전체</button>
+      <button class="filter-btn noodle" onclick="filterMarkers('noodle')">🍜 면류</button>
+      <button class="filter-btn rice"   onclick="filterMarkers('rice')">🍚 밥류+a</button>
+      <button class="filter-btn etc"    onclick="filterMarkers('etc')">🎪 기타</button>
+    </div>
     <div class="search-wrap">
       <input id="search-input" type="text" placeholder="매장·메뉴·코멘트 검색" aria-label="맛집 검색" oninput="onSearchInput()" />
     </div>
@@ -66,7 +68,7 @@
 
   <div class="body">
     <div class="sidebar" id="sidebar">
-      <div class="sheet-handle" onclick="toggleSheet()"></div>
+      <button type="button" class="sheet-handle" id="sheet-handle" onclick="toggleSheet()" aria-label="맛집 목록 펼치기/접기" aria-expanded="false" aria-controls="list"></button>
       <div class="sidebar-header" onclick="onSidebarHeaderClick(event)">
         <span>목록 클릭 → 지도에서 확인</span>
         <div style="display:flex;gap:6px;align-items:center;" onclick="event.stopPropagation()">
@@ -82,12 +84,12 @@
       <div id="recent-strip" style="display:none;">
         <span class="recent-label">최근 본:</span><span id="recent-chips"></span>
       </div>
-      <div class="list" id="list"></div>
-      <div id="empty-state" style="display:none;">
-        <div style="font-size:30px;">🔍</div>
+      <div id="empty-state" role="status" style="display:none;">
+        <div style="font-size:30px;" aria-hidden="true">🔍</div>
         <div>조건에 맞는 맛집이 없어요</div>
         <button onclick="resetFilters()">필터 초기화</button>
       </div>
+      <div class="list" id="list"></div>
     </div>
     <div class="map-wrap">
       <div id="map" style="width:100%;height:100%;"></div>
@@ -100,7 +102,7 @@
           <div class="fixed-head">📌 고정 위치</div>
           <div class="fixed-list" id="fixed-list"></div>
           <div class="fixed-add-form" id="fixed-add-form" style="display:none;">
-            <input id="fixed-name" maxlength="20" placeholder="이름 (예: 우리집)" />
+            <input id="fixed-name" maxlength="20" placeholder="이름 (예: 우리집)" aria-label="고정 위치 이름" />
             <div class="fixed-add-actions">
               <button class="fixed-cancel" onclick="cancelAddFixed()">취소</button>
               <button class="fixed-save" onclick="startFixedPick()">지도에서 위치 지정 →</button>
@@ -136,11 +138,11 @@
     <h2 id="add-title"><span id="add-title-text">🍽 맛집 추가</span> <span class="step-badge" id="add-step-badge">1/2</span></h2>
     <div id="add-step1">
       <div class="form-row">
-        <label>매장명 *</label>
-        <input id="f-name" placeholder="예) 후암 쌀국수" />
+        <label for="f-name">매장명 *</label>
+        <input id="f-name" autocomplete="off" placeholder="예) 후암 쌀국수" />
       </div>
       <div class="form-row">
-        <label>카테고리 *</label>
+        <label for="f-cat">카테고리 *</label>
         <select id="f-cat">
           <option value="noodle">🍜 면류</option>
           <option value="rice">🍚 밥류+a</option>
@@ -148,17 +150,17 @@
         </select>
       </div>
       <div class="form-row">
-        <label>메뉴 및 금액</label>
-        <input id="f-menu" placeholder="예) 소고기 쌀국수 9,500원" />
+        <label for="f-menu">메뉴 및 금액</label>
+        <input id="f-menu" autocomplete="off" placeholder="예) 소고기 쌀국수 9,500원" />
       </div>
       <div class="form-row">
-        <label>코멘트</label>
-        <div class="comment-lines" id="f-comment-lines"></div>
+        <label id="f-comment-label">코멘트</label>
+        <div class="comment-lines" id="f-comment-lines" role="group" aria-labelledby="f-comment-label"></div>
         <button type="button" class="comment-add-btn" onclick="addCommentLine()">＋ 줄 추가</button>
       </div>
       <div class="form-row">
-        <label>태그</label>
-        <div class="tag-toggles" id="f-tags"></div>
+        <label id="f-tags-label">태그</label>
+        <div class="tag-toggles" id="f-tags" role="group" aria-labelledby="f-tags-label"></div>
       </div>
       <div class="modal-actions">
         <button class="btn-cancel" onclick="closeAddModal()">취소</button>
@@ -167,7 +169,7 @@
     </div>
     <div id="add-step2" style="display:none;">
       <div class="form-row">
-        <label>위치 선택 *</label>
+        <label id="pick-label">위치 선택 *</label>
         <button class="map-pick-btn" id="pick-btn" onclick="startPicking()">🗺 핀 드래그로 위치 선택</button>
         <div class="form-hint" id="pick-hint">버튼을 누르면 지도에 드래그 핀이 생깁니다</div>
       </div>
@@ -185,8 +187,8 @@
     <h2>🗑 맛집 삭제</h2>
     <p class="sub">모든 사용자에게서 삭제됩니다.<br>확인을 위해 매장명을 그대로 입력해주세요.</p>
     <div class="form-row">
-      <label>매장명: <b id="del-name"></b></label>
-      <input id="del-input" oninput="onDelInput()" placeholder="매장명 입력" />
+      <label for="del-input">매장명: <b id="del-name"></b></label>
+      <input id="del-input" autocomplete="off" oninput="onDelInput()" placeholder="매장명 입력" />
     </div>
     <div class="modal-actions">
       <button class="btn-cancel" onclick="cancelDelete()">취소</button>
@@ -231,8 +233,8 @@
     <h2>👤 닉네임 설정</h2>
     <p class="sub">맛집 추가·별점에 닉네임이 함께 기록됩니다.</p>
     <div class="form-row">
-      <label>닉네임 *</label>
-      <input id="f-nick" maxlength="20" placeholder="예) 영희" onkeydown="if(event.key==='Enter')saveNickname()" />
+      <label for="f-nick">닉네임 *</label>
+      <input id="f-nick" autocomplete="nickname" maxlength="20" placeholder="예) 영희" onkeydown="if(event.key==='Enter')saveNickname()" />
     </div>
     <div class="modal-actions">
       <button class="btn-cancel" id="nick-cancel" onclick="closeNicknameModal()">취소</button>
