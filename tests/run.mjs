@@ -491,6 +491,83 @@ const searchFocused = await page.evaluate(() => document.activeElement === docum
 ok("단축키 R(룰렛)/Esc(닫기)/'/'(검색)", recOpened && recClosed && searchFocused, JSON.stringify({recOpened, recClosed, searchFocused}));
 await page.evaluate(() => document.activeElement.blur());
 
+// ── UI 폴리시 회귀 방지 (대비·터치영역·라벨·키보드·빈 상태·모바일 레이아웃) ──
+const contrastOf = sel => page.evaluate(sel => {
+  const el = document.querySelector(sel); if (!el) return 0;
+  const cv = document.createElement('canvas'); cv.width = cv.height = 1; const cx = cv.getContext('2d', { willReadFrequently: true });
+  const rgba = c => { cx.clearRect(0,0,1,1); cx.fillStyle = '#000'; cx.fillStyle = c; cx.fillRect(0,0,1,1); const d = cx.getImageData(0,0,1,1).data; return [d[0], d[1], d[2], d[3] / 255]; };
+  const lum = ([r,g,b]) => { const f = v => { v/=255; return v<=.03928 ? v/12.92 : Math.pow((v+.055)/1.055,2.4); }; return .2126*f(r)+.7152*f(g)+.0722*f(b); };
+  const fg = rgba(getComputedStyle(el).color);
+  let bg = [255,255,255,1];
+  for (let e = el; e; e = e.parentElement) { const c = rgba(getComputedStyle(e).backgroundColor); if (c[3] > .5) { bg = c; break; } }
+  const a = lum(fg), b = lum(bg);
+  return (Math.max(a,b)+.05)/(Math.min(a,b)+.05);
+}, sel);
+
+await page.evaluate(() => { window.closeAddModal?.(); document.getElementById('sidebar').classList.remove('expanded','half'); });
+// 대비 (라이트)
+const cLight = { rec: await contrastOf('.rec-btn'), add: await contrastOf('.add-btn'), noodle: await contrastOf('.filter-btn.noodle'), rice: await contrastOf('.filter-btn.rice'), etc: await contrastOf('.filter-btn.etc'), tag: await contrastOf('.item-tag.noodle') };
+ok('대비(라이트): 추천/추가 버튼·카테고리 칩·태그 ≥ 4.5:1', Object.values(cLight).every(v => v >= 4.5), JSON.stringify(Object.fromEntries(Object.entries(cLight).map(([k,v]) => [k, +v.toFixed(2)]))));
+await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+const cDark = { add: await contrastOf('.add-btn'), noodle: await contrastOf('.filter-btn.noodle'), rice: await contrastOf('.filter-btn.rice'), etc: await contrastOf('.filter-btn.etc'), tag: await contrastOf('.item-tag.noodle') };
+ok('대비(다크): 추가 버튼·카테고리 칩·태그 ≥ 4.5:1', Object.values(cDark).every(v => v >= 4.5), JSON.stringify(Object.fromEntries(Object.entries(cDark).map(([k,v]) => [k, +v.toFixed(2)]))));
+await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+const opac = await page.evaluate(() => [...document.querySelectorAll('.filter-btn')].map(b => getComputedStyle(b).opacity));
+ok('비활성 카테고리 칩을 흐리게(opacity) 처리하지 않음', opac.every(o => o === '1'), opac.join(','));
+
+// 모바일 터치 영역 44px / 글자 크기 / 헤더 / 검색창 분리
+const touch = await page.evaluate(() => Object.fromEntries(['.rec-btn','.add-btn','#settings-btn','.filter-btn.noodle','.tag-chip','#search-input'].map(s => { const r = document.querySelector(s).getBoundingClientRect(); return [s, Math.round(r.height)]; })));
+ok('모바일 주요 컨트롤 높이 ≥ 44px', Object.values(touch).every(h => h >= 44), JSON.stringify(touch));
+const fonts = await page.evaluate(() => ({ menu: parseFloat(getComputedStyle(document.querySelector('.item-menu')).fontSize), tag: parseFloat(getComputedStyle(document.querySelector('.item-tag')).fontSize), badge: parseFloat(getComputedStyle(document.querySelector('.item-tagbadge, .item-tag')).fontSize), count: parseFloat(getComputedStyle(document.getElementById('count-label')).fontSize) }));
+ok('글자 크기: 메뉴 13px·태그/뱃지/개수 ≥ 12px', fonts.menu >= 13 && fonts.tag >= 12 && fonts.badge >= 12 && fonts.count >= 12, JSON.stringify(fonts));
+const head = await page.evaluate(() => { const h = document.querySelector('header h1'); return { h: Math.round(h.getBoundingClientRect().height), clipped: h.scrollWidth > h.clientWidth + 1 }; });
+ok('모바일 헤더 제목이 한 줄(꺾임·잘림 없음)', head.h < 30 && !head.clipped, JSON.stringify(head));
+const srch = await page.evaluate(() => { const i = document.getElementById('search-input').getBoundingClientRect(), c = document.querySelector('.cat-chips').getBoundingClientRect(); return { w: Math.round(i.width), vw: innerWidth, above: i.bottom <= c.top + 1 }; });
+ok('모바일 검색창이 칩 줄과 분리되어 전체 폭', srch.w >= srch.vw - 40 && srch.above, JSON.stringify(srch));
+
+// 라벨 연결
+await page.evaluate(() => window.openAddModal());
+const labels = await page.evaluate(() => ({
+  inputs: ['f-name','f-cat','f-menu','f-nick','del-input'].map(id => [id, document.getElementById(id).labels.length > 0]),
+  comment: [...document.querySelectorAll('.comment-line-input')].every(i => !!i.getAttribute('aria-label')),
+  groups: ['f-tags','f-comment-lines'].every(id => !!document.getElementById(id).getAttribute('aria-labelledby'))
+}));
+ok('폼 입력창에 라벨 연결(매장명·카테고리·메뉴·닉네임·삭제확인·코멘트·태그)', labels.inputs.every(([, v]) => v) && labels.comment && labels.groups, JSON.stringify(labels));
+await page.evaluate(() => window.closeAddModal());
+
+// 키보드: 목록 항목 + 시트 손잡이
+const li = await page.evaluate(() => { const e = document.querySelector('#list .list-item'); return { tab: e.tabIndex, role: e.getAttribute('role') }; });
+await page.evaluate(() => document.querySelector('#list .list-item[data-id="x1"]').focus());
+await page.keyboard.press('Enter');
+await page.waitForTimeout(300);
+const kopen = await page.evaluate(() => window.__matzip.openPlaceId);
+ok('목록 항목 키보드 접근(tabindex/role + Enter로 열기)', li.tab === 0 && li.role === 'button' && kopen === 'x1', `${JSON.stringify(li)} open=${kopen}`);
+const hdl = await page.evaluate(() => { const h = document.getElementById('sheet-handle'); const sb = document.getElementById('sidebar'); sb.classList.remove('expanded','half'); return { tag: h.tagName }; });
+await page.waitForTimeout(50);
+const exp0 = await page.evaluate(() => document.getElementById('sheet-handle').getAttribute('aria-expanded'));
+await page.click('#sheet-handle');
+await page.waitForTimeout(50);
+const exp1 = await page.evaluate(() => document.getElementById('sheet-handle').getAttribute('aria-expanded'));
+ok('시트 손잡이 = <button> + aria-expanded 연동', hdl.tag === 'BUTTON' && exp0 === 'false' && exp1 === 'true', `${exp0}→${exp1}`);
+await page.evaluate(() => document.getElementById('sidebar').classList.remove('expanded','half'));
+
+// 접힌 시트의 화면 밖 목록은 포커스 불가 + 지도 영역(.body)은 어떤 경우에도 스크롤되지 않음
+await page.evaluate(() => document.getElementById('sidebar').classList.remove('expanded', 'half'));
+await page.waitForTimeout(450);   // 접힘 애니메이션(.28s) 뒤에 숨김 적용
+const clipChk = await page.evaluate(() => {
+  const li = document.querySelector('#list .list-item'); li.focus();
+  const body = document.querySelector('.body'); body.scrollTop = 80;
+  return { vis: getComputedStyle(document.getElementById('list')).visibility, focused: document.activeElement === li, scrollTop: body.scrollTop, overflow: getComputedStyle(body).overflow };
+});
+ok('접힌 시트 목록은 포커스 불가 + .body 스크롤 불가(지도 밀림 방지)', clipChk.vis === 'hidden' && !clipChk.focused && clipChk.scrollTop === 0, JSON.stringify(clipChk));
+// 검색 결과 없음 안내가 화면 안에 표시
+await page.fill('#search-input', '존재하지않는검색어zzz');
+await page.waitForTimeout(300);
+const emp = await page.evaluate(() => { const e = document.getElementById('empty-state'); const r = e.getBoundingClientRect(); return { display: getComputedStyle(e).display, top: Math.round(r.top), vh: innerHeight }; });
+ok('검색 결과 없음 안내가 화면 안에 보임', emp.display !== 'none' && emp.top > 0 && emp.top < emp.vh - 80, JSON.stringify(emp));
+await page.fill('#search-input', '');
+await page.waitForTimeout(300);
+
 ok('JS 런타임 에러 없음', pageErrors.length === 0, pageErrors.join(' | ').slice(0,200));
 
 await browser.close();

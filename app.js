@@ -261,7 +261,13 @@ function addPlaceToUI(p) {
   item.className = 'list-item';
   item.dataset.id = p.id;
   item.innerHTML = listItemInner(p);
+  item.tabIndex = 0;
+  item.setAttribute('role', 'button');
   item.onclick = () => openInfo(p.id);
+  item.onkeydown = e => {
+    if (e.target !== item) return;                       // 내부 요소(버튼 등)의 키 입력은 그대로 둠
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openInfo(p.id); }
+  };
   document.getElementById('list').appendChild(item);
   listItemMap[p.id] = item;
 }
@@ -333,18 +339,33 @@ function clearActiveMarker() {
 }
 
 // 모바일에선 시트에 가리지 않도록 마커를 화면 중앙보다 약간 위로 팬
-function panToPlace(pos) {
+function panToPlace(pos, cardH) {
   const mobile = window.matchMedia('(max-width: 640px)').matches;
   try {
     const proj = map.getProjection();
     if (mobile && proj && proj.fromCoordToOffset && proj.fromOffsetToCoord) {
       const off = proj.fromCoordToOffset(pos);
-      off.y += 48;
+      const H = document.getElementById('map').clientHeight;
+      // 팝업(카드 높이 + 마커 위 꼬리 36px + 여백)이 지도 영역 맨 위를 넘지 않도록 마커 위치를 정함.
+      // 단, 접힌 시트(하단 96px)에 마커가 가려지지 않게 아래쪽은 제한.
+      let m = cardH ? cardH + 36 + 18 : H / 2 - 48;
+      const shortScreen = window.matchMedia('(max-height: 700px)').matches;   // 이때는 시트 미리보기가 숨겨짐(CSS)
+      m = Math.min(m, H - (shortScreen ? 0 : 96) - 24);
+      off.y += H / 2 - m;                // 지도 중심이 마커보다 (H/2 - m) 만큼 아래에 오도록 이동
       map.panTo(proj.fromOffsetToCoord(off));
       return;
     }
   } catch (e) {}
   map.panTo(pos);
+}
+
+// 모바일: 팝업 카드가 DOM에 붙어 높이를 잴 수 있을 때까지 잠깐 기다렸다가 지도를 이동
+function panWhenCardReady(id, pos, tries = 0) {
+  if (openPlaceId !== id) return;                      // 그 사이 다른 곳을 열었으면 중단
+  const cards = document.querySelectorAll('.iw');
+  const card = cards[cards.length - 1];                // 가장 최근에 열린 카드
+  if ((!card || !card.offsetHeight) && tries < 8) { setTimeout(() => panWhenCardReady(id, pos, tries + 1), 50); return; }
+  panToPlace(pos, card ? card.offsetHeight : 0);
 }
 
 function openInfo(id) {
@@ -360,7 +381,8 @@ function openInfo(id) {
   openPlaceId = id;
   setMarkerActive(id, true);
   activeMarkerId = id;
-  panToPlace(marker.getPosition());
+  if (window.matchMedia('(max-width: 640px)').matches) panWhenCardReady(id, marker.getPosition());
+  else panToPlace(marker.getPosition());
 
   const mobile = window.matchMedia('(max-width: 640px)').matches;
   const item = listItemMap[id];
@@ -676,7 +698,7 @@ function toggleTag(tagId) {
 
 function commentLineRowHtml(value) {
   return `<div class="comment-line-row">
-    <input type="text" class="comment-line-input" value="${esc(value)}" placeholder="맛, 위치, 팁 등 자유롭게" />
+    <input type="text" class="comment-line-input" value="${esc(value)}" placeholder="맛, 위치, 팁 등 자유롭게" aria-label="코멘트 한 줄" />
     <button type="button" class="comment-line-del" onclick="removeCommentLine(this)" aria-label="줄 삭제">✕</button>
   </div>`;
 }
@@ -1484,6 +1506,13 @@ function onSidebarHeaderClick(e) {
     g.addEventListener('touchmove', onMove, { passive: true });
     g.addEventListener('touchend', onEnd);
   });
+  // 스크린리더용: 시트가 펼쳐졌는지 손잡이 버튼(aria-expanded)에 반영
+  const handle = document.getElementById('sheet-handle');
+  if (handle) {
+    const sync = () => handle.setAttribute('aria-expanded', String(sb.classList.contains('expanded') || sb.classList.contains('half')));
+    new MutationObserver(sync).observe(sb, { attributes: true, attributeFilter: ['class'] });
+    sync();
+  }
 })();
 
 // ─────────────────────────────────────────────
