@@ -381,6 +381,12 @@ ok('업데이트 배너 표시→승인→SKIP_WAITING 전송',
   updateFlow.shown && updateFlow.hidden && updateFlow.sent?.type === 'SKIP_WAITING',
   JSON.stringify(updateFlow.sent));
 const swSrc = await page.evaluate(async () => (await (await fetch('sw.js')).text()));
+// 캐시 일관성: 새 HTML이 옛 CSS/JS와 섞여 화면이 깨지는 것 방지 (GitHub Pages max-age=600 대응)
+const htmlSrc = await page.evaluate(async () => (await (await fetch('index.html')).text()));
+const cssV = htmlSrc.match(/href="styles\.css\?v=(\d+)"/)?.[1], jsV = htmlSrc.match(/src="app\.js\?v=(\d+)"/)?.[1];
+const cacheV = swSrc.match(/const CACHE = 'matzip-v(\d+)'/)?.[1];
+ok('캐시 일관성: CSS·JS에 ?v= 버전, sw.js CACHE 버전과 일치', !!cssV && cssV === jsV && cssV === cacheV, `css=${cssV} js=${jsV} sw=${cacheV}`);
+ok('캐시 일관성: sw.js가 항상 서버 재검증(no-cache) + 설치 시 HTTP 캐시 우회(reload)', swSrc.includes("cache: 'no-cache'") && swSrc.includes("cache: 'reload'") && swSrc.includes('ignoreSearch'));
 ok('sw.js: 수동 승인 방식(SKIP_WAITING 리스너, 자동 skipWaiting 제거)',
   swSrc.includes("SKIP_WAITING") && swSrc.includes('registration.active'));
 
