@@ -180,7 +180,7 @@ header h1 { font-size: 15px; font-weight: 700; }
 .tag-chip.active { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 700; }
 .tag-chip.fav.active { background: #e0447c; border-color: #e0447c; color: #fff; }
 
-.body { display: flex; flex: 1; overflow: hidden; overflow: clip; position: relative; }   /* clip: 포커스·scrollIntoView로도 스크롤되어 지도가 밀리는 것을 방지 */
+.body { display: flex; flex: 1; min-height: 0; overflow: hidden; overflow: clip; position: relative; }   /* clip: 포커스·scrollIntoView로도 스크롤되어 지도가 밀리는 것을 방지 */
 
 /* ── 사이드바 ── */
 .sidebar {

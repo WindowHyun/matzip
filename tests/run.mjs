@@ -458,6 +458,17 @@ ok('최신 등록순 정렬', newFirst === 'x1', `first=${newFirst}`);
 await page.selectOption('#sort-select', 'default');
 await page.waitForTimeout(60);
 
+// 데스크톱: 목록이 길어도 페이지(문서)가 늘어나거나 스크롤되지 않아야 함 (핀 클릭 시 화면이 밀리며 CSS 깨지는 회귀 방지)
+await page.setViewportSize({ width: 1280, height: 800 });
+await page.evaluate(() => { const l = document.getElementById('list'); for (let i = 0; i < 80; i++) { const d = document.createElement('div'); d.className = 'list-item'; d.style.height = '88px'; d.textContent = 'dummy ' + i; l.appendChild(d); } });
+await page.evaluate(() => window.openInfo('d1'));
+await page.evaluate(() => document.querySelector('#list .list-item:last-child').scrollIntoView({ block: 'nearest' }));
+await page.waitForTimeout(150);
+const deskScroll = await page.evaluate(() => ({ docH: document.documentElement.scrollHeight, innerH: innerHeight, top: document.documentElement.scrollTop, bodyH: Math.round(document.querySelector('.body').getBoundingClientRect().height) }));
+ok('데스크톱: 목록이 길어도 문서가 늘어나거나 스크롤되지 않음 (핀/목록 scrollIntoView)', deskScroll.docH <= deskScroll.innerH && deskScroll.top === 0 && deskScroll.bodyH < deskScroll.innerH, JSON.stringify(deskScroll));
+await page.evaluate(() => document.querySelectorAll('#list .list-item').forEach(e => { if (e.textContent.startsWith('dummy')) e.remove(); }));
+await page.setViewportSize({ width: 390, height: 800 });
+
 await page.evaluate(() => window.dismissUpdate());   // 혹시 떠 있는 배너 정리
 // T. 최근 본 맛집
 await page.evaluate(() => window.openInfo('d1'));
