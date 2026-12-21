@@ -1,7 +1,7 @@
 // 서울 맛집 지도 — 서비스 워커 (앱 셸 캐시, 네트워크 우선)
 // ★ 배포할 때마다 CACHE 이름과 index.html의 ?v= 값을 함께 올릴 것
 //   (GitHub Pages는 max-age=600이라, 버전 없이는 새 HTML에 옛 CSS/JS가 섞여 화면이 깨질 수 있음)
-const CACHE = 'matzip-v6';
+const CACHE = 'matzip-v7';
 const ASSETS = ['./', './index.html', './styles.css', './app.js', './manifest.webmanifest', './icon.svg', './icon-180.png'];
 
 self.addEventListener('install', e => {
