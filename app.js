@@ -1,8 +1,29 @@
-import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js';
-import { getAuth, signInAnonymously } from 'https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js';
-import {
-  getFirestore, collection, doc, getDocs, setDoc, updateDoc, deleteDoc, query, orderBy, onSnapshot
-} from 'https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js';
+// Firebase SDK는 동적 import — CDN 장애로 로드가 실패해도 앱이 멈추지 않고,
+// 저장된(캐시) 목록을 읽기 전용으로 보여준다.
+const FB_CDN = 'https://www.gstatic.com/firebasejs/11.0.2/';
+let initializeApp, getAuth, signInAnonymously;
+let getFirestore, collection, doc, getDocs, setDoc, updateDoc, deleteDoc, onSnapshot;
+let sdkFailed = false;
+try {
+  const [appM, authM, fsM] = await Promise.all([
+    import(FB_CDN + 'firebase-app.js'), import(FB_CDN + 'firebase-auth.js'), import(FB_CDN + 'firebase-firestore.js')
+  ]);
+  ({ initializeApp } = appM);
+  ({ getAuth, signInAnonymously } = authM);
+  ({ getFirestore, collection, doc, getDocs, setDoc, updateDoc, deleteDoc, onSnapshot } = fsM);
+} catch (e) {
+  sdkFailed = true;
+  console.warn('Firebase SDK 로드 실패 — 저장된 목록만 읽기 전용으로 표시', e);
+  const down = () => Promise.reject(Object.assign(new Error('서버에 연결할 수 없어요'), { code: 'unavailable' }));
+  initializeApp = () => ({});
+  getAuth = () => ({ currentUser: null, authStateReady: () => Promise.resolve() });
+  signInAnonymously = down;
+  getFirestore = () => ({});
+  collection = (_db, name) => ({ __col: name });
+  doc = (_db, col, id) => ({ __col: col, id });
+  getDocs = setDoc = updateDoc = deleteDoc = down;
+  onSnapshot = () => () => {};
+}
 
 // ─────────────────────────────────────────────
 // 설정
@@ -67,7 +88,8 @@ function normalizePlace(raw, id) {
     comment: toStr(raw.comment),
     tags: Array.isArray(raw.tags) ? raw.tags.filter(t => typeof t === 'string').slice(0, MAX_TAGS) : [],
     added_by: toStr(raw.added_by),
-    created_at: toStr(raw.created_at)
+    created_at: toStr(raw.created_at),
+    updated_at: toStr(raw.updated_at)   // 편집 충돌 감지용 (없으면 '')
   };
 }
 function normalizePlaces(list) {
@@ -114,6 +136,12 @@ let readOnly = false;
 let activeFilter = 'all';
 let activeTagFilter = null;
 let openIW = null;
+// 열린 인포윈도우를 닫고 상태·히스토리를 함께 정리 (모든 닫기 경로는 이 함수를 거친다)
+function closeIW() {
+  if (openIW) openIW.close();
+  openIW = null; openPlaceId = null;
+  syncLayers();
+}
 let openPlaceId = null;
 let activeListItem = null;
 const markerMap = {};    // id → { marker, iw }
@@ -186,6 +214,46 @@ function resortList() {
 // ─────────────────────────────────────────────
 // 지도 초기화
 // ─────────────────────────────────────────────
+// 네이버 지도 SDK가 로드되지 않았을 때(CDN·키·네트워크 장애): 앱 전체가 멈추지 않도록 같은 모양의 빈 껍데기를 쓰고,
+// 목록·검색·필터·룰렛은 그대로 동작시키며 맛집 정보는 지도 대신 하단 카드로 보여준다.
+const mapFallback = typeof naver === 'undefined' || !naver.maps;
+if (mapFallback) {
+  console.warn('네이버 지도 SDK 로드 실패 — 목록 전용 모드');
+  const mapEl = document.getElementById('map');
+  mapEl.innerHTML = '<div class="map-fallback-msg" role="status">🗺 지도를 불러오지 못했어요<br><small>목록은 계속 쓸 수 있어요. 새로고침하면 다시 시도해요.</small></div>' +
+    '<div class="map-fallback-card" id="map-fallback-card" role="dialog" aria-label="맛집 정보" hidden>' +
+    '<button type="button" class="map-fallback-close" aria-label="닫기">✕</button><div class="map-fallback-body"></div></div>';
+  const card = document.getElementById('map-fallback-card');
+  const cardBody = card.querySelector('.map-fallback-body');
+  card.querySelector('.map-fallback-close').addEventListener('click', () => { closeIW(); clearActiveMarker(); });
+  const noop = () => {};
+  function FbInfoWindow(opts) {
+    this._c = opts && opts.content; this._open = false;
+    this.setContent = c => { this._c = c; if (this._open) this._render(); };
+    this._render = () => { if (typeof this._c === 'string') cardBody.innerHTML = this._c; else cardBody.replaceChildren(this._c); card.hidden = false; };
+    this.open = () => { this._open = true; this._render(); };
+    this.close = () => { if (this._open) { this._open = false; card.hidden = true; } };
+  }
+  function FbMarker(opts) {
+    this._pos = opts && opts.position;
+    this.setPosition = p => { this._pos = p; }; this.getPosition = () => this._pos;
+    this.getElement = () => null;
+    this.setMap = this.setVisible = this.setIcon = this.setTitle = this.setZIndex = this.setDraggable = this.setCursor = noop;
+  }
+  function FbLatLng(lat, lng) { this._lat = lat; this._lng = lng; this.lat = () => this._lat; this.lng = () => this._lng; }
+  function FbMap() {
+    this.getCenter = () => new FbLatLng(37.5545, 126.9730); this.getProjection = () => null;
+    this.panTo = this.setZoom = this.setCenter = this.setOptions = this.setMapTypeId = noop;
+  }
+  window.naver = { maps: {
+    Map: FbMap, Marker: FbMarker, InfoWindow: FbInfoWindow, LatLng: FbLatLng,
+    Point: function (x, y) { this.x = x; this.y = y; }, Size: function (w, h) { this.w = w; this.h = h; },
+    Event: { addListener: () => ({}) }, MapTypeId: { NORMAL: 'normal', HYBRID: 'hybrid' }
+  } };
+}
+// 위치를 지도에서 직접 고르는 기능은 지도가 있어야 함
+function needMap() { if (mapFallback) { toast('지도를 불러온 뒤에 사용할 수 있어요'); return true; } return false; }
+
 const map = new naver.maps.Map('map', {
   center: new naver.maps.LatLng(37.5545, 126.9730),
   zoom: 15,
@@ -199,7 +267,7 @@ naver.maps.Event.addListener(map, 'click', () => {
   if (Date.now() < suppressMapClickUntil) return;
   if (fixedPickMode) return;
   if (!movingId && !isDraggingNew) {
-    if (openIW) { openIW.close(); openIW = null; openPlaceId = null; }
+    closeIW();
     if (activeListItem) { activeListItem.classList.remove('active'); activeListItem = null; }
     clearActiveMarker();
   }
@@ -348,7 +416,7 @@ function removePlaceFromUI(id) {
   if (entry) { entry.iw.close(); entry.marker.setMap(null); delete markerMap[id]; }
   const item = listItemMap[id];
   if (item) { item.remove(); delete listItemMap[id]; }
-  if (openPlaceId === id) { openIW = null; openPlaceId = null; }
+  if (openPlaceId === id) closeIW();
   if (activeMarkerId === id) activeMarkerId = null;
 }
 
@@ -428,7 +496,7 @@ function panWhenCardReady(id, pos, tries = 0) {
 }
 
 function openInfo(id) {
-  if (openIW) openIW.close();
+  if (openIW) openIW.close();   // (같은 레이어 안에서 다른 곳으로 이동 — 히스토리 항목은 그대로 유지)
   if (activeListItem) activeListItem.classList.remove('active');
   clearActiveMarker();
 
@@ -440,6 +508,7 @@ function openInfo(id) {
   openPlaceId = id;
   setMarkerActive(id, true);
   activeMarkerId = id;
+  syncLayers();
   if (window.matchMedia('(max-width: 640px)').matches) panWhenCardReady(id, marker.getPosition());
   else panToPlace(marker.getPosition());
 
@@ -548,8 +617,9 @@ async function confirmDelete() {
 let movingId = null;
 
 function startMovePlace(id) {
+  if (needMap()) return;
   if (readOnly) { toast('위치 수정은 로그인(익명) 활성화 후 가능해요'); return; }
-  if (openIW) { openIW.close(); openIW = null; openPlaceId = null; }
+  closeIW();
   clearActiveMarker();
   movingId = id;
   const place = places.find(p => p.id === id);
@@ -574,11 +644,12 @@ async function confirmDrag() {
     const place = places.find(p => p.id === movingId);
     const savedId = movingId;
     if (place) {
-      const prev = { lat: place.lat, lng: place.lng, _dist: place._dist };
+      const prev = { lat: place.lat, lng: place.lng, _dist: place._dist, updated_at: place.updated_at };
       place.lat = pos.lat();
       place.lng = pos.lng();
+      place.updated_at = new Date().toISOString();
       if (myLoc) place._dist = haversine(myLoc.lat, myLoc.lng, place.lat, place.lng);
-      const { error } = await dbTry(updateDoc(doc(db, 'places', savedId), { lat: place.lat, lng: place.lng }));
+      const { error } = await dbTry(updateDoc(doc(db, 'places', savedId), { lat: place.lat, lng: place.lng, updated_at: place.updated_at }));
       if (error) {
         Object.assign(place, prev);   // 저장 실패 → 좌표·거리를 원래대로 (마커도 아래 updatePlaceUI에서 복귀)
         toast('위치 저장 실패: ' + dbErrMsg(error)); console.error(error);
@@ -643,7 +714,9 @@ function matchesFilter(p, query) {
 function filterMarkers(cat) {
   activeFilter = cat;
   document.querySelectorAll('.filter-btn').forEach(b => {
-    b.classList.toggle('active', b.classList.contains(cat) || (cat==='all' && b.classList.contains('all')));
+    const on = b.classList.contains(cat) || (cat==='all' && b.classList.contains('all'));
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', String(on));
   });
   applyFilter();
 }
@@ -683,8 +756,7 @@ function applyFilter() {
   if (openPlaceId) {
     const op = places.find(x => x.id === openPlaceId);
     if (!op || !matchesFilter(op, query)) {
-      if (openIW) openIW.close();
-      openIW = null; openPlaceId = null;
+      closeIW();
       clearActiveMarker();
     }
   }
@@ -702,9 +774,9 @@ function resetFilters() {
 function renderTagFilters() {
   const wrap = document.getElementById('tag-filters');
   wrap.innerHTML =
-    `<button class="tag-chip fav ${favOnly?'active':''}" onclick="toggleFavFilter()" aria-label="찜한 곳만 보기">❤️ 찜</button>` +
+    `<button class="tag-chip fav ${favOnly?'active':''}" aria-pressed="${favOnly}" onclick="toggleFavFilter()" aria-label="찜한 곳만 보기">❤️ 찜</button>` +
     TAGS.map(t =>
-      `<button class="tag-chip ${activeTagFilter===t.id?'active':''}" onclick="filterByTag('${t.id}')">${t.label}</button>`
+      `<button class="tag-chip ${activeTagFilter===t.id?'active':''}" aria-pressed="${activeTagFilter===t.id}" onclick="filterByTag('${t.id}')">${t.label}</button>`
     ).join('');
 }
 
@@ -806,6 +878,7 @@ function nextAddStep() {
 function prevAddStep() { setAddStep(1); }
 
 function openAddModal() {
+  if (needMap()) return;
   editingId = null;
   document.getElementById('add-title-text').textContent = '🍽 맛집 추가';
   document.getElementById('add-step-badge').style.display = '';
@@ -817,13 +890,15 @@ function openAddModal() {
   document.getElementById('modal-overlay').classList.add('open');
 }
 
+let editBaseStamp = '';
 // 이미 등록된 정보 수정 (이름/카테고리/메뉴/코멘트/태그). 위치는 '위치 수정'에서 별도 처리
 function openEditModal(id) {
   if (readOnly) { toast('정보 수정은 로그인(익명) 활성화 후 가능해요'); return; }
   const p = places.find(x => x.id === id);
   if (!p) return;
-  if (openIW) { openIW.close(); openIW = null; openPlaceId = null; }
+  closeIW();
   editingId = id;
+  editBaseStamp = p.updated_at || '';   // 이 시점의 버전 — 저장 때 달라져 있으면 그 사이 누가 고친 것
   document.getElementById('f-name').value = p.name || '';
   document.getElementById('f-cat').value = p.cat || 'noodle';
   document.getElementById('f-menu').value = p.menu || '';
@@ -850,8 +925,15 @@ async function submitEdit() {
   if (comment.length > MAX_COMMENT) { alert(`코멘트는 합쳐서 ${MAX_COMMENT}자까지 쓸 수 있어요. (현재 ${comment.length}자)`); return; }
   if (readOnly) { toast('정보 수정은 로그인(익명) 활성화 후 가능해요'); return; }
 
-  const patch = { name, cat, menu, comment, tags: selectedTags.slice() };
+  if (savingPlace) return;   // 연타 방지
+  // 수정 창을 열어 둔 사이 다른 사람이 같은 맛집을 고쳤다면(실시간으로 updated_at이 바뀜) 덮어쓰기 전에 확인
+  if ((p.updated_at || '') !== editBaseStamp &&
+      !confirm('입력하는 사이에 다른 사람이 이 맛집을 수정했어요.\n내 내용으로 덮어쓸까요?\n\n(취소하면 창을 닫고 다시 열어 최신 내용을 확인할 수 있어요)')) return;
+
+  const patch = { name, cat, menu, comment, tags: selectedTags.slice(), updated_at: new Date().toISOString() };
+  setSaving(true);
   const { error } = await dbTry(updateDoc(doc(db, 'places', id), patch));
+  setSaving(false);
   if (error) { alert('수정 실패: ' + dbErrMsg(error)); return; }
 
   Object.assign(p, patch);
@@ -911,6 +993,26 @@ function stopAddDrag() {
   document.getElementById('pick-banner').classList.remove('show');
 }
 
+// 저장 중 중복 클릭 방지 (추가/수정 공용)
+let savingPlace = false;
+function setSaving(on) {
+  savingPlace = on;
+  ['add-next-btn', 'add-submit-btn'].forEach(id => { const b = document.getElementById(id); if (b) b.disabled = on; });
+}
+
+// 같은 이름(500m 이내) 또는 15m 이내에 이미 있는 맛집 — 중복 등록 경고용
+const normName = n => String(n || '').toLowerCase().replace(/[\s\-_.·,()]/g, '');
+function findSimilarPlace(name, lat, lng) {
+  const key = normName(name);
+  let best = null;
+  for (const p of places) {
+    const d = haversine(lat, lng, p.lat, p.lng);
+    const same = key && normName(p.name) === key;
+    if ((same && d <= 500) || d <= 15) { if (!best || d < best.dist) best = { place: p, dist: d }; }
+  }
+  return best;
+}
+
 async function submitAdd() {
   const name    = document.getElementById('f-name').value.trim();
   const cat     = document.getElementById('f-cat').value;
@@ -921,15 +1023,21 @@ async function submitAdd() {
   if (comment.length > MAX_COMMENT) { alert(`코멘트는 합쳐서 ${MAX_COMMENT}자까지 쓸 수 있어요. (현재 ${comment.length}자)`); return; }
   if (!pickedLat || !pickedLng) { alert('위치를 먼저 선택해주세요.'); return; }
   if (readOnly) { toast('추가는 로그인(익명) 활성화 후 가능해요'); return; }
+  if (savingPlace) return;   // 연타 방지
+
+  const dup = findSimilarPlace(name, pickedLat, pickedLng);
+  if (dup && !confirm(`비슷한 맛집이 이미 있어요.\n\n"${dup.place.name}" (${fmtDist(dup.dist)} 거리)\n\n그래도 추가할까요?`)) return;
 
   const newPlace = {
-    id: 'u' + Date.now(),
+    id: 'u' + Date.now() + Math.random().toString(36).slice(2, 6),   // 같은 밀리초에 두 명이 추가해도 ID가 겹치지 않게
     name, cat, lat: pickedLat, lng: pickedLng, menu, comment,
     tags: selectedTags.slice(), added_by: nickname || '익명',
     created_at: new Date().toISOString()   // 최신순 정렬용 (ISO 문자열)
   };
 
+  setSaving(true);
   const { error } = await dbTry(setDoc(doc(db, 'places', newPlace.id), newPlace));
+  setSaving(false);
   if (error) { alert('추가 실패: ' + dbErrMsg(error)); return; }
 
   upsertLocalPlace(newPlace);
@@ -1008,6 +1116,16 @@ function closeRecommendModal() {
   document.getElementById('rec-overlay').classList.remove('open');
 }
 
+// 룰렛 가중치 — 베이지안 평균: 표가 적으면 기본 3점 쪽으로 끌어당겨 5점 1표가 4.8점 50표를 이기지 못하게 함
+// (평가 없음 = 3점. 표가 쌓일수록 실제 평균에 가까워짐)
+const ROULETTE_PRIOR_MEAN = 3, ROULETTE_PRIOR_VOTES = 3;
+function rouletteWeight(s) {
+  if (!s || !(s.count > 0)) return ROULETTE_PRIOR_MEAN;
+  const bayes = (ROULETTE_PRIOR_VOTES * ROULETTE_PRIOR_MEAN + s.average * s.count) / (ROULETTE_PRIOR_VOTES + s.count);
+  return Math.max(0.5, bayes);
+}
+const prefersReducedMotion = () => !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
 async function recommendByCat(cat) {
   if (isSpinning) return;
   lastRecCat = cat;
@@ -1041,10 +1159,7 @@ async function recommendByCat(cat) {
   // 별점 평균 가중치 랜덤 (평가 없으면 기본 3점, 직전 추천 제외)
   let candidates = pool.length > 1 && recommendedId ? pool.filter(p => p.id !== recommendedId) : pool;
   if (!candidates.length) candidates = pool;
-  const weights = candidates.map(p => {
-    const s = summaries[p.id];
-    return s && s.count > 0 ? Math.max(0.5, s.average) : 3;
-  });
+  const weights = candidates.map(p => rouletteWeight(summaries[p.id]));
   const total = weights.reduce((a, b) => a + b, 0);
   let r = Math.random() * total, picked = candidates[0];
   for (let i = 0; i < candidates.length; i++) { r -= weights[i]; if (r <= 0) { picked = candidates[i]; break; } }
@@ -1057,6 +1172,14 @@ function spinRoulette(pool, picked) {
   isSpinning = true;
   setGotoEnabled(false);
   const resultEl = document.getElementById('rec-result');
+
+  if (prefersReducedMotion()) {   // 움직임 줄이기: 회전 연출 없이 바로 결과
+    recommendedId = picked.id;
+    renderRecResult(picked);
+    setGotoEnabled(true);
+    isSpinning = false;
+    return;
+  }
 
   const totalDuration = pool.length > 1 ? 2200 : 600;
   let elapsed = 0;
@@ -1121,6 +1244,7 @@ function respinRoulette() {
 
 // 당첨 컨페티 + 햅틱
 function celebrate(container) {
+  if (prefersReducedMotion()) return;   // 움직임 줄이기: 컨페티·진동 생략
   if (navigator.vibrate) { try { navigator.vibrate(60); } catch (e) {} }
   const colors = ['#e85d26', '#f6a623', '#2c7a4b', '#7b5ea7', '#2563eb'];
   for (let i = 0; i < 18; i++) {
@@ -1141,7 +1265,9 @@ function gotoRecommend() {
     const p = places.find(x => x.id === id);
     if (p && p.cat !== activeFilter) filterMarkers('all');
   }
-  activeTagFilter = null; renderTagFilters();
+  activeTagFilter = null;
+  favOnly = false;    // 찜 필터가 켜진 채로 찜하지 않은 곳이 추천되면 마커가 숨겨져 있으므로 함께 해제
+  renderTagFilters();
   document.getElementById('search-input').value = '';
   applyFilter();
   closeRecommendModal();
@@ -1318,6 +1444,7 @@ function cancelAddFixed() {
 }
 
 function startFixedPick() {
+  if (needMap()) return;
   const name = document.getElementById('fixed-name').value.trim();
   if (!name) { alert('이름을 입력해주세요.'); return; }
   beginFixedPickMode({ mode: 'add', name });
@@ -1428,11 +1555,16 @@ async function importData(input) {
   if (!f) return;
   try {
     const j = JSON.parse(await f.text());
-    // 개인 데이터만 복원 (맛집 데이터는 DB가 원본)
+    // 개인 데이터(찜·고정 위치·닉네임)만 복원 — 내보낸 places/summaries는 참고용 사본이고 DB가 원본이라 복원하지 않음
     if (Array.isArray(j.favs)) { favs = new Set(j.favs.filter(x => typeof x === 'string')); localStorage.setItem('matzip_favs', JSON.stringify([...favs])); }
     if (Array.isArray(j.fixed)) { fixedList = normalizeFixed(j.fixed); saveFixedList(); renderFixed(); }
+    if (typeof j.nickname === 'string' && j.nickname.trim()) {
+      nickname = j.nickname.trim().slice(0, 20);
+      localStorage.setItem('matzip_nickname', nickname);
+      updateNickBtn();
+    }
     renderAll();
-    toast('가져오기 완료 (찜·가봤어요·고정위치)');
+    toast('가져오기 완료 (찜·고정 위치·닉네임)');
   } catch { toast('가져오기 실패: 파일 형식 오류'); }
   input.value = '';
   toggleMenu(false);
@@ -1456,17 +1588,87 @@ function toggleMapType() {
 }
 
 // ─────────────────────────────────────────────
+// 레이어(모달·인포윈도우) — 뒤로가기 연동 + 포커스 관리
+// ─────────────────────────────────────────────
+const OVERLAY_IDS = ['modal-overlay', 'del-overlay', 'rec-overlay', 'nick-overlay'];
+const overlayEl = id => document.getElementById(id);
+const isOverlayOpen = id => overlayEl(id).classList.contains('open');
+
+// 가장 위의 레이어 하나를 닫는다. 닫았으면 true (필수 닉네임 모달처럼 못 닫는 건 false)
+function closeTopLayer({ includeInfo = true } = {}) {
+  if (isOverlayOpen('rec-overlay')) { closeRecommendModal(); return true; }
+  if (isOverlayOpen('modal-overlay')) { closeAddModal(); return true; }
+  if (isOverlayOpen('del-overlay')) { cancelDelete(); return true; }
+  if (nickname && isOverlayOpen('nick-overlay')) { closeNicknameModal(); return true; }
+  if (includeInfo && openIW) { closeIW(); clearActiveMarker(); return true; }
+  return false;
+}
+
+// 레이어가 하나라도 열려 있는 동안 history 항목을 1개 유지 → 뒤로가기(안드로이드 제스처 포함)가 페이지 이탈 대신 레이어를 닫음
+let layerPushed = false, ignorePops = 0;
+function hasOpenLayer() { return !!openIW || OVERLAY_IDS.some(isOverlayOpen); }
+function syncLayers() {
+  const any = hasOpenLayer();
+  if (any && !layerPushed) {
+    try { history.pushState({ matzipLayer: true }, '', location.href); layerPushed = true; } catch (e) {}
+  } else if (!any && layerPushed) {
+    layerPushed = false;
+    if (history.state && history.state.matzipLayer) { ignorePops++; history.back(); }   // 코드로 닫았으면 쌓아둔 항목도 제거
+  }
+}
+window.addEventListener('popstate', () => {
+  if (ignorePops > 0) { ignorePops--; return; }   // 우리가 호출한 history.back()
+  if (!layerPushed) return;                        // 레이어와 무관한 이동
+  layerPushed = false;                             // 브라우저가 항목을 이미 소비함
+  closeTopLayer();
+  syncLayers();                                    // 아직 열린 레이어가 남아 있으면 항목을 다시 쌓음
+});
+
+// 모달: 열리면 모달로 포커스를 옮기고, 닫히면 열기 전 위치로 되돌림 + Tab 포커스를 모달 안에 가둠
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+let returnFocusEl = null;
+const wasOpen = {};
+function topOpenOverlay() { return OVERLAY_IDS.map(overlayEl).filter(el => el.classList.contains('open')).pop() || null; }
+function onOverlayClassChange(el) {
+  const open = el.classList.contains('open');
+  if (open === !!wasOpen[el.id]) return;
+  wasOpen[el.id] = open;
+  if (open) {
+    if (!returnFocusEl && document.activeElement && document.activeElement !== document.body) returnFocusEl = document.activeElement;
+    const modal = el.querySelector('.modal');
+    if (modal) modal.focus({ preventScroll: true });
+  } else if (!topOpenOverlay()) {
+    const back = returnFocusEl; returnFocusEl = null;
+    const ae = document.activeElement;
+    if (back && back.isConnected && (!ae || ae === document.body || el.contains(ae))) { try { back.focus({ preventScroll: true }); } catch (e) {} }
+  }
+  syncLayers();
+}
+const overlayObserver = new MutationObserver(muts => muts.forEach(m => onOverlayClassChange(m.target)));
+OVERLAY_IDS.forEach(id => overlayObserver.observe(overlayEl(id), { attributes: true, attributeFilter: ['class'] }));
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Tab') return;
+  const ov = topOpenOverlay();
+  if (!ov) return;
+  const modal = ov.querySelector('.modal');
+  const items = [...ov.querySelectorAll(FOCUSABLE)].filter(el => el.offsetParent !== null);
+  if (!items.length) { e.preventDefault(); if (modal) modal.focus(); return; }
+  const first = items[0], last = items[items.length - 1], ae = document.activeElement;
+  if (!ov.contains(ae) || (!e.shiftKey && ae === last) || (e.shiftKey && (ae === first || ae === modal))) {
+    e.preventDefault();
+    (e.shiftKey ? last : first).focus();
+  }
+});
+
+// ─────────────────────────────────────────────
 // 키보드 단축키 (데스크톱): / 검색, R 룰렛, Esc 닫기
 // ─────────────────────────────────────────────
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
-    if (document.getElementById('rec-overlay').classList.contains('open')) { closeRecommendModal(); return; }
-    if (document.getElementById('modal-overlay').classList.contains('open')) { closeAddModal(); return; }
-    if (document.getElementById('del-overlay').classList.contains('open')) { cancelDelete(); return; }
-    if (nickname && document.getElementById('nick-overlay').classList.contains('open')) { closeNicknameModal(); return; }
+    if (closeTopLayer({ includeInfo: false })) return;
     if (document.getElementById('menu-pop').classList.contains('open')) { toggleMenu(false); return; }
     if (document.getElementById('fixed-panel').classList.contains('open')) { toggleFixedPanel(false); return; }
-    if (openIW) { openIW.close(); openIW = null; openPlaceId = null; clearActiveMarker(); }
+    if (openIW) { closeIW(); clearActiveMarker(); }
     return;
   }
   if (e.target && e.target.matches && e.target.matches('input, textarea, select')) return;
@@ -1597,11 +1799,15 @@ function upsertLocalPlace(p) {
 
 async function loadPlaces() {
   try {
-    const snap = await getDocs(query(collection(db, 'places'), orderBy('created_at', 'asc')));
-    places = snap.docs.map(d => normalizePlace(d.data(), d.id)).filter(Boolean);
+    // orderBy('created_at')를 쓰지 않는다 — created_at이 없는 문서가 쿼리에서 통째로 빠지기 때문. 정렬은 클라이언트에서.
+    const snap = await getDocs(collection(db, 'places'));
+    places = snap.docs.map(d => normalizePlace(d.data(), d.id)).filter(Boolean)
+      .sort((a, b) => a.created_at.localeCompare(b.created_at));
+    return true;
   } catch (error) {
     console.error('places load error', error);
     if (!places.length) places = JSON.parse(JSON.stringify(DEFAULT_PLACES));
+    return false;   // 호출한 쪽이 좋은 캐시를 덮어쓰지 않도록 실패를 알림
   }
 }
 
@@ -1634,13 +1840,18 @@ function rebuildMyRatings() {
 }
 
 async function loadSummaries() {
-  ratingDocs = {};
   try {
     const snap = await getDocs(collection(db, 'ratings'));
-    snap.forEach(d => { ratingDocs[d.id] = d.data(); });
-  } catch (error) { console.error('ratings load error', error); }
+    const docs = {};
+    snap.forEach(d => { docs[d.id] = d.data(); });
+    ratingDocs = docs;
+  } catch (error) {
+    console.error('ratings load error', error);
+    return false;   // 실패하면 캐시된 별점 요약(summaries)을 그대로 둔다 (빈 값으로 덮어쓰지 않음)
+  }
   rebuildSummaries();
   rebuildMyRatings();   // 로그인이 먼저 끝났다면 내 별점도 여기서 채움
+  return true;
 }
 
 // ─────────────────────────────────────────────
@@ -1691,11 +1902,49 @@ function onRatingsChange(payload) {
 
 const FS_EVENT = { added: 'INSERT', modified: 'UPDATE', removed: 'DELETE' };
 
+// 맛집 한 건이 로컬과 달라졌는지
+const PLACE_FIELDS = ['name', 'cat', 'lat', 'lng', 'menu', 'comment', 'added_by', 'created_at', 'updated_at'];
+function placeChanged(a, b) {
+  return PLACE_FIELDS.some(k => a[k] !== b[k]) || JSON.stringify(a.tags) !== JSON.stringify(b.tags);
+}
+
+// 구독 첫 스냅샷 = 서버의 현재 전체 상태. 초기 getDocs와 구독 시작 사이에 생긴 추가·수정·삭제를 여기서 따라잡는다.
+// (캐시에서 온 스냅샷(오프라인)은 '없다'는 증거가 못 되므로 삭제 대조는 건너뜀)
+function reconcilePlaces(snap) {
+  const seen = new Set();
+  snap.docs.forEach(d => {
+    const n = normalizePlace(d.data(), d.id);
+    if (!n) { if (places.some(p => p.id === d.id)) removePlaceLocal(d.id); return; }
+    seen.add(n.id);
+    const cur = places.find(p => p.id === n.id);
+    if (!cur) onPlacesChange({ eventType: 'INSERT', new: n });
+    else if (placeChanged(cur, n)) onPlacesChange({ eventType: 'UPDATE', new: n });
+  });
+  if (!(snap.metadata && snap.metadata.fromCache)) {
+    places.filter(p => !seen.has(p.id)).forEach(p => removePlaceLocal(p.id));
+  }
+}
+
+function reconcileRatings(snap) {
+  const next = {};
+  snap.docs.forEach(d => { const r = d.data(); next[d.id] = { place_id: r.place_id, user_id: r.user_id, score: r.score }; });
+  const fromCache = !!(snap.metadata && snap.metadata.fromCache);
+  const beforeSum = summaries, beforeMine = myRatings;
+  ratingDocs = fromCache ? { ...ratingDocs, ...next } : next;
+  rebuildSummaries();
+  rebuildMyRatings();
+  const ids = new Set([...Object.keys(beforeSum), ...Object.keys(summaries), ...Object.keys(beforeMine), ...Object.keys(myRatings)]);
+  ids.forEach(pid => {
+    const a = beforeSum[pid], b = summaries[pid];
+    const sumDiff = !a !== !b || (a && b && (a.average !== b.average || a.count !== b.count));
+    if (sumDiff || beforeMine[pid] !== myRatings[pid]) refreshRatingUI(pid);
+  });
+}
+
 function subscribeRealtime() {
-  // 첫 스냅샷은 loadPlaces/loadSummaries가 이미 반영한 전체 상태이므로 건너뜀
   let firstPlaces = true, firstRatings = true;
-  onSnapshot(query(collection(db, 'places'), orderBy('created_at', 'asc')), snap => {
-    if (firstPlaces) { firstPlaces = false; return; }
+  onSnapshot(collection(db, 'places'), snap => {
+    if (firstPlaces) { firstPlaces = false; reconcilePlaces(snap); return; }
     snap.docChanges().forEach(ch => {
       const row = { ...ch.doc.data(), id: ch.doc.id };
       onPlacesChange({ eventType: FS_EVENT[ch.type], new: ch.type === 'removed' ? null : row, old: { id: ch.doc.id } });
@@ -1703,7 +1952,7 @@ function subscribeRealtime() {
   }, e => console.warn('places 실시간 구독 오류', e));
 
   onSnapshot(collection(db, 'ratings'), snap => {
-    if (firstRatings) { firstRatings = false; return; }
+    if (firstRatings) { firstRatings = false; reconcileRatings(snap); return; }
     snap.docChanges().forEach(ch => {
       const row = { ...ch.doc.data(), id: ch.doc.id };
       onRatingsChange({ eventType: FS_EVENT[ch.type], new: ch.type === 'removed' ? null : row, old: row });
@@ -1725,6 +1974,11 @@ async function signIn() {
 // ─────────────────────────────────────────────
 // 초기화
 // ─────────────────────────────────────────────
+function hideLoading() {
+  document.getElementById('loading').style.display = 'none';
+  window.__matzipReady = true;   // index.html의 '로딩이 멈췄을 때' 안내 타이머가 참고
+}
+
 async function init() {
   renderTagFilters();
   renderFixed();
@@ -1743,22 +1997,26 @@ async function init() {
     places = cached.places;
     summaries = cached.summaries || {};
     renderAll();
-    document.getElementById('loading').style.display = 'none';
+    hideLoading();
   }
 
   // 2) 데이터 로드는 인증과 병렬 시작 (places 읽기는 로그인 불필요)
-  const dataPromise = Promise.all([loadPlaces(), loadSummaries()]).then(() => {
-    saveCache();
+  const dataPromise = Promise.all([loadPlaces(), loadSummaries()]).then(([placesOk, ratingsOk]) => {
+    if (placesOk && ratingsOk) saveCache();   // 하나라도 실패하면 기존 캐시(좋은 데이터)를 덮어쓰지 않음
     renderAll();
-    document.getElementById('loading').style.display = 'none';
+    hideLoading();
   }).catch(e => {
     console.warn('데이터 로드 실패', e);
-    document.getElementById('loading').style.display = 'none';
+    hideLoading();
   });
 
   // 3) 익명 로그인 (실패해도 읽기는 가능)
   try { await signIn(); }
-  catch (e) { console.warn('익명 로그인 실패 — 읽기 전용 모드', e); readOnly = true; toast('읽기 전용 모드 (익명 로그인 비활성)'); }
+  catch (e) {
+    console.warn('익명 로그인 실패 — 읽기 전용 모드', e);
+    readOnly = true;
+    toast(sdkFailed ? '서버에 연결할 수 없어요 — 저장된 목록만 보여드려요' : '읽기 전용 모드 (익명 로그인 비활성)');
+  }
 
   // 4) 데이터까지 준비되면 내 별점 반영 (열려 있는 팝업만 갱신)
   await dataPromise;
@@ -1858,7 +2116,7 @@ window.__matzip = {
   get markerMap(){ return markerMap; },
   jumpToFixed, deleteFixedNow,
   buildIwContent, buildIwElement, onPlacesChange, onRatingsChange, esc, showUpdateBanner,
-  normalizePlace, normalizeFixed, normalizeSummaries, loadCacheData, sortedPlaces, dbErrMsg, fmtAvg
+  normalizePlace, normalizeFixed, normalizeSummaries, loadCacheData, sortedPlaces, dbErrMsg, fmtAvg, rouletteWeight, closeTopLayer, findSimilarPlace, reconcilePlaces, reconcileRatings, get sdkFailed(){ return sdkFailed; }, get mapFallback(){ return mapFallback; }
 };
 
 init();

@@ -6,7 +6,7 @@ Supabase → Firebase 전환 후 남은 설정/이전 절차입니다.
 
 | 컬렉션 | 문서 ID | 필드 |
 |---|---|---|
-| `places` | 기존 `id` 그대로 (`d1`, `u1730…`) | `name, cat, lat, lng, menu, comment, tags[], added_by, created_at(ISO 문자열)` |
+| `places` | 기존 `id` 그대로 (`d1`, `u1730…`) | `name, cat, lat, lng, menu, comment, tags[], added_by, created_at(ISO 문자열), updated_at(수정 시각, 선택 — 편집 충돌 감지용)` |
 | `ratings` | `{place_id}_{user_id}` | `place_id, user_id, score(1~5), updated_at` |
 
 별점 평균/개수는 DB에 저장하지 않고 앱이 `ratings` 전체에서 계산합니다(`rating_summary` 뷰 대체).
@@ -27,7 +27,7 @@ firebase deploy --only firestore:rules --project <PROJECT_ID>
 
 쓰기는 열어두되 **문서 모양은 규칙이 강제**합니다.
 - **생성**: 필드 화이트리스트, 필수 필드(`name, cat, lat, lng, created_at`), 타입·길이·좌표 범위, `created_at`은 ISO 형식이고 미래 연도 불가
-- **수정**: `name/cat/lat/lng/menu/comment/tags`만 바꿀 수 있고(`id/created_at/added_by` 불변), 최종 값의 타입·길이·좌표를 검증.
+- **수정**: `name/cat/lat/lng/menu/comment/tags/updated_at`만 바꿀 수 있고(`id/created_at/added_by` 불변), 최종 값의 타입·길이·좌표를 검증.
   문서 전체의 화이트리스트는 보지 않아서, 옛 문서에 다른 필드가 있어도 이름 수정·위치 이동은 막히지 않습니다.
 - 길이 제한: `name` 100, `menu` 200, `comment` 1000(앱 입력창의 `maxlength`·합계 검사와 같은 값), `added_by` 50, `tags` 10개
 

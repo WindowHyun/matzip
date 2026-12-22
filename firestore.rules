@@ -18,6 +18,7 @@ service cloud.firestore {
         && optStr(d, 'menu', 200)
         && optStr(d, 'comment', 1000)
         && optStr(d, 'added_by', 50)
+        && optStr(d, 'updated_at', 40)   // 편집 충돌 감지용 타임스탬프(ISO 문자열)
         && (!('tags' in d) || (d.tags is list && d.tags.size() <= 10));
     }
 
@@ -25,7 +26,7 @@ service cloud.firestore {
     //  - created_at이 없으면 orderBy('created_at') 쿼리에서 문서가 통째로 사라지므로 필수
     //  - ISO 형식(toISOString)만 허용하고, 미래 연도는 거부 — '9999' 같은 값으로 최신순 맨 위를 고정하는 장난 방지
     function validNewPlace(d, placeId) {
-      return d.keys().hasOnly(['id', 'name', 'cat', 'lat', 'lng', 'menu', 'comment', 'tags', 'added_by', 'created_at'])
+      return d.keys().hasOnly(['id', 'name', 'cat', 'lat', 'lng', 'menu', 'comment', 'tags', 'added_by', 'created_at', 'updated_at'])
         && d.keys().hasAll(['name', 'cat', 'lat', 'lng', 'created_at'])
         && validFields(d)
         && (!('id' in d) || d.id == placeId)
@@ -42,7 +43,7 @@ service cloud.firestore {
       // 문서 전체의 hasOnly/hasAll은 보지 않는다 → 옛 문서에 화이트리스트 밖 필드가 있어도 이름 수정·위치 이동은 막히지 않음
       allow update: if signedIn()
         && request.resource.data.diff(resource.data).affectedKeys()
-             .hasOnly(['name', 'cat', 'lat', 'lng', 'menu', 'comment', 'tags'])
+             .hasOnly(['name', 'cat', 'lat', 'lng', 'menu', 'comment', 'tags', 'updated_at'])
         && validFields(request.resource.data);
       allow delete: if signedIn();
     }

@@ -52,7 +52,7 @@ const FAIL = () => Promise.reject(Object.assign(new Error('Missing or insufficie
 export function setDoc(ref, data){ if (window.__fbFail) return FAIL(); window.__fbWrites.push({ op:'set', col:ref.__col, id:ref.id, data }); return Promise.resolve(); }
 export function updateDoc(ref, data){ if (window.__fbFail) return FAIL(); window.__fbWrites.push({ op:'update', col:ref.__col, id:ref.id, data }); return Promise.resolve(); }
 export function deleteDoc(ref){ window.__fbWrites.push({ op:'delete', col:ref.__col, id:ref.id }); return Promise.resolve(); }
-export function onSnapshot(){ return () => {}; }
+export function onSnapshot(c, cb){ (window.__snap = window.__snap || {})[c.__col] = cb; return () => {}; }
 `;
 
 const NAVER_STUB = () => {
@@ -291,14 +291,17 @@ await page.click('#del-overlay .btn-cancel');
 ok('삭제 모달 가드(이름 불일치 시 비활성)', delOpen && delDisabled && (await page.locator('#list .list-item').count()) === 2);
 
 // K. PWA
-const manifestOk = await page.evaluate(async () => {
+const manifestChk = await page.evaluate(async () => {
   const link = document.querySelector('link[rel="manifest"]');
-  if (!link) return false;
+  if (!link) return { ok: false };
   const r = await fetch(link.href);
   const j = await r.json();
-  return r.ok && j.name && j.icons.length === 2;
+  const has = (size, purpose) => j.icons.some(i => i.sizes === size && i.type === 'image/png' && (i.purpose || 'any').split(' ').includes(purpose));
+  // 선언한 아이콘 파일이 실제로 이미지로 내려오는지
+  const files = await Promise.all(j.icons.map(async i => { const x = await fetch(new URL(i.src, link.href)); return x.ok && (x.headers.get('content-type') || '').startsWith('image/'); }));
+  return { ok: r.ok && !!j.name, p192: has('192x192', 'any'), p512: has('512x512', 'any'), maskable: has('512x512', 'maskable'), files: files.every(Boolean) };
 });
-ok('PWA manifest (SVG+PNG 아이콘)', manifestOk);
+ok('PWA manifest — 크롬 설치 조건(192/512 PNG + maskable)·아이콘 파일 응답', manifestChk.ok && manifestChk.p192 && manifestChk.p512 && manifestChk.maskable && manifestChk.files, JSON.stringify(manifestChk));
 
 // 접근성/모바일: viewport 확대 제한 금지 + 지도 touch-action
 const vpInfo = await page.evaluate(() => ({
@@ -731,6 +734,251 @@ await page.waitForTimeout(80);
 const writesAfter = await page.evaluate(() => window.__fbWrites.length);
 ok('코멘트 합계 1000자 초과 시 안내 후 저장 안 함', dlgMsg.includes('1000자') && writesAfter === writesBefore, `dialog="${dlgMsg}" writes ${writesBefore}→${writesAfter}`);
 await page.evaluate(() => { document.getElementById('f-name').value = ''; document.getElementById('f-comment-lines').innerHTML = ''; });
+
+// Y. 오프라인/장애 대응 · 접근성 · 뒤로가기 · 동기화 대조 · 편집 충돌 · 중복 방지 · 룰렛 · 아이콘
+const BASE_PLACES = JSON.stringify(PLACES);
+async function freshPage({ sdkFail = false, noNaver = false, cache = null, reduced = false, viewport = null } = {}) {
+  const c = await browser.newContext({ geolocation: { latitude: 37.55, longitude: 126.976 }, permissions: ['geolocation'], reducedMotion: reduced ? 'reduce' : 'no-preference', viewport: viewport || { width: 1280, height: 800 } });
+  const pg = await c.newPage();
+  const errs = [];
+  pg.on('pageerror', e => errs.push(String(e)));
+  if (!noNaver) await pg.addInitScript(NAVER_STUB);
+  await pg.addInitScript(([nick, cacheJson]) => { try { localStorage.setItem('matzip_nickname', nick); if (cacheJson) localStorage.setItem('matzip_cache', cacheJson); } catch (e) {} }, ['tester', cache ? JSON.stringify(cache) : null]);
+  await pg.route('**/*', route => {
+    const url = route.request().url();
+    const H = { 'Access-Control-Allow-Origin': '*' };
+    if (url.startsWith(BASE)) return route.continue();
+    const JS = { ...H, 'content-type': 'application/javascript' };
+    if (url.includes('firebase-')) {
+      if (sdkFail) return route.abort();
+      if (url.includes('firebase-app.js')) return route.fulfill({ status: 200, headers: JS, body: MOCK_FB_APP });
+      if (url.includes('firebase-auth.js')) return route.fulfill({ status: 200, headers: JS, body: MOCK_FB_AUTH });
+      return route.fulfill({ status: 200, headers: JS, body: MOCK_FB_FIRESTORE });
+    }
+    if (url.includes('oapi.map.naver.com')) return noNaver ? route.abort() : route.fulfill({ status: 200, headers: JS, body: '' });
+    return route.fulfill({ status: 200, headers: H, body: '' });
+  });
+  await pg.goto(`${BASE}/index.html`, { waitUntil: 'load' });
+  return { pg, c, errs };
+}
+
+// Y-1. Firebase SDK 로드 실패 → 앱이 멈추지 않고 캐시 목록을 읽기 전용으로 표시
+{
+  const cached = { t: 1, places: [{ id: 'k1', name: '캐시맛집', cat: 'rice', lat: 37.55, lng: 126.97, menu: '', comment: '', tags: [], added_by: 'a', created_at: '2026-01-01T00:00:00.000Z' }], summaries: {} };
+  const { pg, c, errs } = await freshPage({ sdkFail: true, cache: cached });
+  await pg.waitForFunction(() => document.querySelectorAll('#list .list-item').length >= 1, null, { timeout: 8000 });
+  await pg.waitForTimeout(400);
+  const st = await pg.evaluate(() => ({ names: [...document.querySelectorAll('.item-name')].map(e => e.textContent), loading: getComputedStyle(document.getElementById('loading')).display, failed: window.__matzip.sdkFailed, toast: document.getElementById('toast').textContent }));
+  ok('Firebase SDK 로드 실패 시에도 캐시 목록 표시 + 로딩 해제', st.names.join() === '캐시맛집' && st.loading === 'none' && st.failed === true, JSON.stringify(st));
+  ok('SDK 실패 시 읽기 전용 안내 토스트', st.toast.includes('서버에 연결할 수 없어요'), st.toast);
+  ok('SDK 실패 시 JS 런타임 에러 없음', errs.length === 0, errs.join(' | ').slice(0, 200));
+  await c.close();
+}
+
+// Y-2. 네이버 지도 SDK 로드 실패 → 목록 전용 모드 (정보 카드 + 지도 의존 기능 안내)
+{
+  const { pg, c, errs } = await freshPage({ noNaver: true });
+  await pg.waitForFunction(() => document.querySelectorAll('#list .list-item').length >= 2, null, { timeout: 8000 });
+  await pg.evaluate(() => window.openInfo('d1'));
+  await pg.waitForTimeout(100);
+  const fb = await pg.evaluate(() => {
+    const card = document.getElementById('map-fallback-card');
+    return { mode: window.__matzip.mapFallback, msg: !!document.querySelector('.map-fallback-msg'), cardShown: !card.hidden && card.textContent.includes('후암 쌀국수'), open: window.__matzip.openPlaceId };
+  });
+  ok('지도 SDK 실패 시 안내 문구 + 목록 항목을 열면 하단 정보 카드 표시', fb.mode && fb.msg && fb.cardShown && fb.open === 'd1', JSON.stringify(fb));
+  await pg.click('.map-fallback-close');
+  const closedCard = await pg.evaluate(() => ({ hidden: document.getElementById('map-fallback-card').hidden, open: window.__matzip.openPlaceId }));
+  ok('정보 카드 닫기', closedCard.hidden && closedCard.open === null, JSON.stringify(closedCard));
+  await pg.evaluate(() => window.openAddModal());
+  const addBlocked = await pg.evaluate(() => ({ modalOpen: document.getElementById('modal-overlay').classList.contains('open'), toast: document.getElementById('toast').textContent }));
+  ok('지도 없이는 맛집 추가(위치 선택) 불가 안내', !addBlocked.modalOpen && addBlocked.toast.includes('지도'), JSON.stringify(addBlocked));
+  await pg.evaluate(() => window.openRecommendModal());
+  await pg.evaluate(() => window.recommendByCat('all'));
+  await pg.waitForFunction(() => !document.getElementById('rec-goto-btn').disabled, null, { timeout: 6000 });
+  ok('지도 없이도 룰렛 동작', true);
+  ok('지도 실패 모드 JS 런타임 에러 없음', errs.length === 0, errs.join(' | ').slice(0, 200));
+  await c.close();
+}
+
+// Y-3. 실시간 첫 스냅샷 대조(reconcile) + 편집 충돌 + 중복 방지 + 연타 방지
+{
+  const { pg, c, errs } = await freshPage();
+  await pg.waitForFunction(() => document.querySelectorAll('#list .list-item').length >= 2 && window.__snap && window.__snap.places, null, { timeout: 8000 });
+  const doc_ = (id, data) => ({ id, data: () => data });
+  const rec = await pg.evaluate(() => {
+    const dd = (id, data) => ({ id, data: () => data });
+    window.__snap.places({ metadata: { fromCache: false }, docChanges: () => [], docs: [
+      dd('d1', { name: '후암 쌀국수(수정됨)', cat: 'noodle', lat: 37.5485, lng: 126.9759, menu: '', comment: '', tags: ['solo'], added_by: '기본', created_at: '2026-01-01' }),
+      dd('n9', { name: '구독전에생김', cat: 'rice', lat: 37.56, lng: 126.98, menu: '', comment: '', tags: [], added_by: 'x', created_at: '2026-02-01' })
+    ] });   // x1은 서버에 없음 = 그 사이 삭제됨
+    return { names: window.__matzip.places.map(p => p.id + ':' + p.name).sort(), listIds: [...document.querySelectorAll('#list .list-item')].map(e => e.dataset.id).sort() };
+  });
+  ok('첫 스냅샷 대조: 누락된 수정·추가·삭제를 따라잡음', rec.names.join() === 'd1:후암 쌀국수(수정됨),n9:구독전에생김' && rec.listIds.join() === 'd1,n9', JSON.stringify(rec));
+  const recOff = await pg.evaluate(() => {
+    window.__matzip.reconcilePlaces({ metadata: { fromCache: true }, docs: [] });   // 오프라인 캐시 스냅샷: 삭제 근거가 못 됨
+    return window.__matzip.places.length;
+  });
+  ok('캐시 스냅샷(오프라인)은 삭제 대조를 건너뜀', recOff === 2, `places=${recOff}`);
+  const recRate = await pg.evaluate(() => {
+    const dd = (id, data) => ({ id, data: () => data });
+    window.__snap.ratings({ metadata: { fromCache: false }, docChanges: () => [], docs: [dd('d1_only', { place_id: 'd1', user_id: 'only', score: 2 })] });
+    return { sum: window.__matzip.summaries.d1, badge: document.querySelector('#list .list-item[data-id="d1"] .item-tagbadge')?.textContent };
+  });
+  ok('첫 별점 스냅샷 대조: 평균·개수·목록 뱃지 갱신(2.0 / 1명)', recRate.sum && recRate.sum.count === 1 && recRate.sum.average === 2 && recRate.badge === '2.0', JSON.stringify(recRate));
+  const after = await pg.evaluate(() => { window.__snap.places({ metadata: {}, docs: [], docChanges: () => [{ type: 'removed', doc: { id: 'n9', data: () => ({}) } }] }); return window.__matzip.places.map(p => p.id).join(); });
+  ok('두 번째 스냅샷부터는 변경분(docChanges)만 반영', after === 'd1', after);
+
+  // 편집 충돌: 수정창을 연 사이 다른 사람이 수정(updated_at 변경) → 덮어쓰기 확인
+  await pg.evaluate(() => window.openEditModal('d1'));
+  await pg.evaluate(() => window.__matzip.onPlacesChange({ eventType: 'UPDATE', new: { id: 'd1', name: '남이고침', cat: 'noodle', lat: 37.5485, lng: 126.9759, menu: '', comment: '', tags: [], added_by: '기본', created_at: '2026-01-01', updated_at: '2026-12-01T00:00:00.000Z' } }));
+  await pg.fill('#f-name', '내가고침');
+  let confirmMsg = '';
+  pg.once('dialog', d => { confirmMsg = d.message(); d.dismiss(); });
+  await pg.evaluate(() => window.submitEdit());
+  await pg.waitForTimeout(80);
+  const w1 = await pg.evaluate(() => window.__fbWrites.filter(w => w.op === 'update' && w.id === 'd1').length);
+  ok('편집 충돌: 다른 사람이 먼저 수정했으면 덮어쓰기 확인(취소 시 저장 안 함)', confirmMsg.includes('다른 사람이') && w1 === 0, `msg="${confirmMsg.slice(0, 30)}" writes=${w1}`);
+  pg.once('dialog', d => d.accept());
+  await pg.evaluate(() => window.submitEdit());
+  await pg.waitForTimeout(120);
+  const w2 = await pg.evaluate(() => window.__fbWrites.filter(w => w.op === 'update' && w.id === 'd1').map(x => x.data));
+  ok('편집 충돌: 확인하면 저장되고 updated_at 기록', w2.length === 1 && w2[0].name === '내가고침' && /^\d{4}-\d\d-\d\dT/.test(w2[0].updated_at), JSON.stringify(w2));
+
+  // 수정 중 충돌 없는 일반 저장은 확인창 없이 통과
+  await pg.evaluate(() => window.openEditModal('d1'));
+  await pg.fill('#f-name', '조용히저장');
+  let dialogSeen = false;
+  pg.once('dialog', d => { dialogSeen = true; d.dismiss(); });
+  await pg.evaluate(() => window.submitEdit());
+  await pg.waitForTimeout(120);
+  ok('충돌 없으면 확인창 없이 저장', !dialogSeen && (await pg.evaluate(() => window.__fbWrites.filter(w => w.op === 'update' && w.id === 'd1').length)) === 2, `dialog=${dialogSeen}`);
+
+  // 비슷한 맛집 탐지(같은 이름 500m 이내 / 15m 이내)
+  const sim = await pg.evaluate(() => {
+    const f = window.__matzip.findSimilarPlace;
+    const near = f('조용히저장', 37.5485, 126.9759), sameNameFar = f('조용히 저장', 37.60, 127.10), diff = f('전혀 다른 집', 37.5600, 126.9800), tooClose = f('다른이름', 37.54851, 126.97591);
+    return { near: near && near.place.id, sameNameFar: sameNameFar, diff: diff, tooClose: tooClose && tooClose.place.id };
+  });
+  ok('중복 탐지: 같은 이름·근처 / 15m 이내는 경고, 멀거나 다른 이름은 통과', sim.near === 'd1' && sim.sameNameFar === null && sim.diff === null && sim.tooClose === 'd1', JSON.stringify(sim));
+
+  // 추가 버튼 연타 → 한 번만 저장 (위치 선택 단계를 실제로 거쳐 좌표 설정)
+  await pg.evaluate(() => { window.openAddModal(); document.getElementById('f-name').value = '연타테스트집'; window.primaryStep1(); window.startPicking(); window.confirmDrag(); });
+  await pg.waitForTimeout(60);
+  let dupDialog = false;
+  pg.on('dialog', d => { dupDialog = true; d.accept(); });
+  await pg.evaluate(() => { window.submitAdd(); window.submitAdd(); window.submitAdd(); });
+  await pg.waitForTimeout(200);
+  const addWrites = await pg.evaluate(() => window.__fbWrites.filter(w => w.op === 'set' && w.col === 'places').map(w => w.id));
+  ok('추가 버튼 연타해도 한 번만 저장 + ID에 난수 접미사', addWrites.length === 1 && /^u\d+[a-z0-9]{1,4}$/.test(addWrites[0]) && !dupDialog, JSON.stringify(addWrites));
+  ok('동기화·충돌·중복 테스트 중 JS 런타임 에러 없음', errs.length === 0, errs.join(' | ').slice(0, 200));
+  await c.close();
+}
+
+// Y-4. 접근성: 닫힌 모달 포커스 차단 · dialog 역할 · 포커스 이동/복귀/트랩 · aria-pressed · aria-live
+{
+  const { pg, c, errs } = await freshPage();
+  await pg.waitForFunction(() => document.querySelectorAll('#list .list-item').length >= 2, null, { timeout: 8000 });
+  const closed = await pg.evaluate(() => ['f-name', 'del-input', 'f-nick'].map(id => getComputedStyle(document.getElementById(id)).visibility));
+  ok('닫힌 모달 안 입력창은 포커스 불가(visibility:hidden)', closed.every(v => v === 'hidden'), JSON.stringify(closed));
+  const roles = await pg.evaluate(() => [...document.querySelectorAll('.modal-overlay .modal')].map(m => [m.getAttribute('role'), m.getAttribute('aria-modal'), !!document.getElementById(m.getAttribute('aria-labelledby'))]));
+  ok('모달 4개 모두 role=dialog + aria-modal + 제목 연결', roles.length === 4 && roles.every(r => /dialog/.test(r[0]) && r[1] === 'true' && r[2]), JSON.stringify(roles));
+  await pg.focus('.rec-btn');
+  await pg.keyboard.press('Enter');
+  await pg.waitForTimeout(80);
+  const inModal = await pg.evaluate(() => document.activeElement.classList.contains('modal') && document.getElementById('rec-overlay').contains(document.activeElement));
+  ok('모달이 열리면 포커스가 모달로 이동', inModal);
+  let stayed = true;
+  for (let i = 0; i < 14; i++) { await pg.keyboard.press('Tab'); stayed = stayed && await pg.evaluate(() => document.getElementById('rec-overlay').contains(document.activeElement)); }
+  for (let i = 0; i < 3; i++) { await pg.keyboard.press('Shift+Tab'); stayed = stayed && await pg.evaluate(() => document.getElementById('rec-overlay').contains(document.activeElement)); }
+  ok('Tab/Shift+Tab 포커스가 모달 밖으로 새지 않음(트랩)', stayed);
+  await pg.keyboard.press('Escape');
+  await pg.waitForTimeout(80);
+  const back = await pg.evaluate(() => ({ closed: !document.getElementById('rec-overlay').classList.contains('open'), onOpener: document.activeElement.classList.contains('rec-btn') }));
+  ok('모달을 닫으면 포커스가 열기 전 버튼으로 복귀', back.closed && back.onOpener, JSON.stringify(back));
+  await pg.click('.filter-btn.rice');
+  const pressed = await pg.evaluate(() => Object.fromEntries([...document.querySelectorAll('.filter-btn')].map(b => [b.className.split(' ')[1], b.getAttribute('aria-pressed')])));
+  ok('카테고리 필터 aria-pressed 동기화', pressed.rice === 'true' && pressed.all === 'false' && pressed.noodle === 'false', JSON.stringify(pressed));
+  await pg.click('.tag-chip.fav');
+  const chips = await pg.evaluate(() => ({ fav: document.querySelector('.tag-chip.fav').getAttribute('aria-pressed'), tag: document.querySelector('.tag-chip:not(.fav)').getAttribute('aria-pressed') }));
+  ok('찜/태그 칩 aria-pressed 동기화', chips.fav === 'true' && chips.tag === 'false', JSON.stringify(chips));
+  await pg.click('.tag-chip.fav');
+  await pg.click('.filter-btn.all');
+  ok('토스트는 role=status + aria-live=polite', await pg.evaluate(() => { const t = document.getElementById('toast'); return t.getAttribute('role') === 'status' && t.getAttribute('aria-live') === 'polite'; }));
+
+  // 뒤로가기: 모달/인포윈도우가 열려 있으면 뒤로가기가 레이어를 닫음 (연동이 깨져 페이지를 벗어나도 ❌로 기록되게 감쌈)
+  try {
+  const urlBefore = pg.url();
+  await pg.evaluate(() => window.openRecommendModal());
+  await pg.waitForTimeout(60);
+  await pg.goBack();
+  await pg.waitForTimeout(100);
+  const modalBack = await pg.evaluate(() => ({ closed: !document.getElementById('rec-overlay').classList.contains('open') }));
+  ok('뒤로가기로 열린 모달이 닫히고 페이지는 유지', modalBack.closed && pg.url() === urlBefore, `${pg.url()}`);
+  await pg.evaluate(() => window.openInfo('d1'));
+  await pg.waitForTimeout(60);
+  await pg.goBack();
+  await pg.waitForTimeout(100);
+  ok('뒤로가기로 열린 인포윈도우가 닫힘', (await pg.evaluate(() => window.__matzip.openPlaceId)) === null && pg.url() === urlBefore);
+  // 코드로 닫으면 쌓아 둔 history 항목도 정리 → 이후 뒤로가기가 정상 동작(항목이 남지 않음)
+  const h0 = await pg.evaluate(() => history.length);
+  await pg.evaluate(() => { window.openRecommendModal(); });
+  await pg.waitForTimeout(40);
+  await pg.evaluate(() => { window.closeRecommendModal(); });
+  await pg.waitForTimeout(150);
+  const stateAfter = await pg.evaluate(() => ({ state: history.state, len: history.length }));
+  ok('코드로 닫으면 history 항목도 제거', !(stateAfter.state && stateAfter.state.matzipLayer), JSON.stringify(stateAfter) + ` (h0=${h0})`);
+  // 레이어 2개(인포윈도우 + 모달): 뒤로가기 한 번에 모달만, 두 번째에 인포윈도우
+  await pg.evaluate(() => { window.openInfo('d1'); window.openRecommendModal(); });
+  await pg.waitForTimeout(60);
+  await pg.goBack(); await pg.waitForTimeout(100);
+  const l1 = await pg.evaluate(() => ({ modal: document.getElementById('rec-overlay').classList.contains('open'), iw: window.__matzip.openPlaceId }));
+  await pg.goBack(); await pg.waitForTimeout(100);
+  const l2 = await pg.evaluate(() => ({ modal: document.getElementById('rec-overlay').classList.contains('open'), iw: window.__matzip.openPlaceId }));
+  ok('겹친 레이어는 뒤로가기 한 번에 하나씩 닫힘', !l1.modal && l1.iw === 'd1' && l2.iw === null, JSON.stringify([l1, l2]));
+  } catch (e) { ok('뒤로가기 연동 테스트가 끝까지 실행됨', false, String(e).split('\n')[0].slice(0, 160)); }
+  ok('접근성·뒤로가기 테스트 중 JS 런타임 에러 없음', errs.length === 0, errs.join(' | ').slice(0, 200));
+  await c.close();
+}
+
+// Y-5. 룰렛: 베이지안 가중치 · 찜 필터 해제 · 움직임 줄이기
+{
+  const { pg, c, errs } = await freshPage();
+  await pg.waitForFunction(() => document.querySelectorAll('#list .list-item').length >= 2, null, { timeout: 8000 });
+  const wts = await pg.evaluate(() => { const w = window.__matzip.rouletteWeight; return { none: w(undefined), zero: w({ average: 0, count: 0 }), one5: w({ average: 5, count: 1 }), many48: w({ average: 4.8, count: 50 }), low: w({ average: 1, count: 100 }) }; });
+  ok('룰렛 가중치: 평가 없음=3, 5점 1표 < 4.8점 50표', wts.none === 3 && wts.zero === 3 && wts.one5 < wts.many48 && wts.one5 > 3 && wts.low >= 0.5 && wts.low < 1.2, JSON.stringify(wts));
+  await pg.click('.tag-chip.fav');   // 찜만 보기 켬 (찜 0개 → 목록 비어 있음)
+  await pg.evaluate(() => window.openRecommendModal());
+  await pg.evaluate(() => window.recommendByCat('all'));
+  await pg.waitForFunction(() => !document.getElementById('rec-goto-btn').disabled, null, { timeout: 8000 });
+  await pg.evaluate(() => window.gotoRecommend());
+  await pg.waitForTimeout(350);
+  const fav = await pg.evaluate(() => ({ active: document.querySelector('.tag-chip.fav').classList.contains('active'), pressed: document.querySelector('.tag-chip.fav').getAttribute('aria-pressed'), visible: [...document.querySelectorAll('#list .list-item')].filter(e => e.style.display !== 'none').length }));
+  ok('"지도에서 보기"가 찜 필터도 해제(추천된 곳이 숨겨지지 않음)', !fav.active && fav.pressed === 'false' && fav.visible === 2, JSON.stringify(fav));
+  await c.close();
+
+  const r = await freshPage({ reduced: true });
+  await r.pg.waitForFunction(() => document.querySelectorAll('#list .list-item').length >= 2, null, { timeout: 8000 });
+  await r.pg.evaluate(() => window.openRecommendModal());
+  await r.pg.evaluate(() => window.recommendByCat('all'));
+  await r.pg.waitForTimeout(120);
+  const rm = await r.pg.evaluate(() => ({ revealed: !!document.querySelector('#rec-result .rec-card-reveal'), spinning: !!document.querySelector('#rec-result .rec-spin'), gotoOn: !document.getElementById('rec-goto-btn').disabled, confetti: document.querySelectorAll('.confetti').length, dur: parseFloat(getComputedStyle(document.querySelector('#rec-overlay .modal')).transitionDuration) }));
+  ok('움직임 줄이기: 룰렛 회전·컨페티 없이 바로 결과 + CSS 전환 거의 0초', rm.revealed && !rm.spinning && rm.gotoOn && rm.confetti === 0 && rm.dur < 0.01, JSON.stringify(rm));
+  await r.c.close();
+}
+
+// Y-6. 정적 점검: dvh · 서비스워커 2xx만 캐시 · preconnect · 가져오기 닉네임
+{
+  const cssSrc = fs.readFileSync(path.join(ROOT, 'styles.css'), 'utf8');
+  const swSrc2 = fs.readFileSync(path.join(ROOT, 'sw.js'), 'utf8');
+  ok('100dvh / 90dvh / prefers-reduced-motion 적용', /height: 100dvh/.test(cssSrc) && /max-height: 90dvh/.test(cssSrc) && /prefers-reduced-motion: reduce/.test(cssSrc));
+  ok('서비스워커는 정상(res.ok) 응답만 캐시', /if \(res\.ok\)/.test(swSrc2));
+  const hints = await page.evaluate(() => [...document.querySelectorAll('link[rel="preconnect"]')].map(l => l.href));
+  ok('preconnect: 쓰지 않는 jsdelivr 제거 + Firebase SDK(www.gstatic.com) 추가', !hints.some(h => h.includes('jsdelivr')) && hints.some(h => h.startsWith('https://www.gstatic.com')), hints.join(' '));
+  await page.setInputFiles('#import-file', { name: 'b.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({ favs: ['x1', 5, null], fixed: [null, { id: 'z', name: '집', lat: 37.5, lng: 127 }], nickname: '복원닉' })) });
+  await page.waitForTimeout(150);
+  const imp = await page.evaluate(() => ({ nick: document.getElementById('nick-btn').textContent, favs: window.__matzip.favs, fixed: window.__matzip.fixedList.length, toast: document.getElementById('toast').textContent }));
+  ok('가져오기: 닉네임 복원 + 깨진 항목 제외 + 정확한 안내 문구', imp.nick.includes('복원닉') && imp.favs.join() === 'x1' && imp.fixed === 1 && imp.toast.includes('닉네임') && !imp.toast.includes('가봤어요'), JSON.stringify(imp));
+}
 
 ok('JS 런타임 에러 없음', pageErrors.length === 0, pageErrors.join(' | ').slice(0,200));
 
