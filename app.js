@@ -42,6 +42,12 @@ const TAG_LABEL = Object.fromEntries(TAGS.map(t => [t.id, t.label]));
 // ─────────────────────────────────────────────
 const CAT_IDS = ['noodle', 'rice', 'etc'];
 const MAX_TAGS = 10;
+const MAX_COMMENT = 1000;   // firestore.rules의 길이 제한과 같은 값 (name 100 / menu 200 / comment 1000)
+// 규칙 거부는 'Missing or insufficient permissions'라 원인을 알 수 없으므로 쉬운 말로 바꿔 보여줌
+function dbErrMsg(e) {
+  if (e && e.code === 'permission-denied') return '입력 형식·길이가 허용 범위를 넘었거나 권한이 없어요';
+  return (e && e.message) || '알 수 없는 오류';
+}
 const isNum = v => typeof v === 'number' && Number.isFinite(v);
 // 문자열은 그대로, 숫자·불리언은 문자열로, 그 외(객체·null·undefined)는 빈 문자열
 const toStr = v => typeof v === 'string' ? v : (typeof v === 'number' || typeof v === 'boolean') ? String(v) : '';
@@ -127,6 +133,8 @@ function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c =>
     ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
 }
+// 평균 점수 표시용 — 소수 첫째 자리까지 반올림 (4.333333 → "4.3", 4 → "4.0")
+function fmtAvg(avg) { return (Math.round((Number(avg) || 0) * 10) / 10).toFixed(1); }
 function avgStars(avg) {
   const n = Math.round(avg || 0);
   return '★'.repeat(n) + '☆'.repeat(5 - n);
@@ -238,7 +246,7 @@ function buildIwContent(p) {
       <div class="iw-rating-card">
         <div class="iw-rating-row">
           <span class="iw-avg-stars">${avgStars(avg)}</span>
-          <span class="iw-avg-label">${cnt > 0 ? `${avg}점 (${cnt}명)` : '평가 없음'}</span>
+          <span class="iw-avg-label">${cnt > 0 ? `${fmtAvg(avg)}점 (${cnt}명)` : '평가 없음'}</span>
         </div>
         <div class="iw-rating-divider"></div>
         <div class="iw-rating-row iw-myrate">
@@ -284,7 +292,7 @@ function listItemInner(p) {
       <div class="item-meta">
         <span class="item-tag ${p.cat}">${catLabel(p.cat)}</span>
         ${favs.has(p.id) ? '<span class="item-fav">❤️</span>' : ''}
-        ${sum && sum.count>0 ? `<span class="item-stars">${avgStars(sum.average)}</span><span class="item-tagbadge">${sum.average}</span>` : ''}
+        ${sum && sum.count>0 ? `<span class="item-stars">${avgStars(sum.average)}</span><span class="item-tagbadge">${fmtAvg(sum.average)}</span>` : ''}
         ${distHtml}
         ${tagBadgesHtml}
       </div>
@@ -458,6 +466,7 @@ function openInfo(id) {
 // ─────────────────────────────────────────────
 async function setRating(id, n) {
   if (readOnly) { toast('별점은 로그인(익명) 활성화 후 가능해요'); return; }
+  const prevMine = myRatings[id];
   myRatings[id] = n;
   const starsEl = document.getElementById(`stars-${id}`);
   if (starsEl) starsEl.querySelectorAll('.star').forEach(s => s.classList.toggle('on', parseInt(s.dataset.n) <= n));
@@ -465,7 +474,12 @@ async function setRating(id, n) {
   const rid = `${id}_${currentUserId}`;
   const ratingData = { place_id: id, user_id: currentUserId, score: n, updated_at: new Date().toISOString() };
   const { error } = await dbTry(setDoc(doc(db, 'ratings', rid), ratingData));
-  if (error) { toast('별점 저장 실패'); console.error(error); return; }
+  if (error) {
+    // 낙관적으로 바꾼 내 별점을 되돌리고 화면(별·인포윈도우)도 원래대로
+    if (prevMine === undefined) delete myRatings[id]; else myRatings[id] = prevMine;
+    refreshRatingUI(id);
+    toast('별점 저장 실패'); console.error(error); return;
+  }
 
   ratingDocs[rid] = { place_id: id, user_id: currentUserId, score: n };
   recomputeSummary(id);
@@ -481,16 +495,8 @@ function refreshRatingUI(id) {
     if (openPlaceId === id) entry.iw.open(map, entry.marker);
   }
   const item = listItemMap[id];
-  const meta = item && item.querySelector('.item-meta');
-  const sum = summaries[id];
-  if (meta) {
-    const existing = meta.querySelector('.item-stars');
-    if (sum && sum.count > 0) {
-      const html = `<span class="item-stars">${avgStars(sum.average)}</span>`;
-      if (existing) existing.outerHTML = html;
-      else meta.insertAdjacentHTML('afterbegin', html);
-    } else if (existing) existing.remove();
-  }
+  if (item && p) item.innerHTML = listItemInner(p);   // 별 + 평균 숫자 뱃지를 함께 다시 그림
+  if (sortMode === 'rating') resortList();            // 별점순 정렬 중이면 순서도 갱신
 }
 
 // ─────────────────────────────────────────────
@@ -568,12 +574,15 @@ async function confirmDrag() {
     const place = places.find(p => p.id === movingId);
     const savedId = movingId;
     if (place) {
+      const prev = { lat: place.lat, lng: place.lng, _dist: place._dist };
       place.lat = pos.lat();
       place.lng = pos.lng();
       if (myLoc) place._dist = haversine(myLoc.lat, myLoc.lng, place.lat, place.lng);
       const { error } = await dbTry(updateDoc(doc(db, 'places', savedId), { lat: place.lat, lng: place.lng }));
-      if (error) { toast('위치 저장 실패'); console.error(error); }
-      else toast('위치 저장됨 📍');
+      if (error) {
+        Object.assign(place, prev);   // 저장 실패 → 좌표·거리를 원래대로 (마커도 아래 updatePlaceUI에서 복귀)
+        toast('위치 저장 실패: ' + dbErrMsg(error)); console.error(error);
+      } else toast('위치 저장됨 📍');
     }
     stopMove();
     if (place) updatePlaceUI(place);
@@ -751,7 +760,7 @@ function toggleTag(tagId) {
 
 function commentLineRowHtml(value) {
   return `<div class="comment-line-row">
-    <input type="text" class="comment-line-input" value="${esc(value)}" placeholder="맛, 위치, 팁 등 자유롭게" aria-label="코멘트 한 줄" />
+    <input type="text" class="comment-line-input" maxlength="200" value="${esc(value)}" placeholder="맛, 위치, 팁 등 자유롭게" aria-label="코멘트 한 줄" />
     <button type="button" class="comment-line-del" onclick="removeCommentLine(this)" aria-label="줄 삭제">✕</button>
   </div>`;
 }
@@ -838,11 +847,12 @@ async function submitEdit() {
   const comment = getCommentLinesValue();
 
   if (!name) { alert('매장명을 입력해주세요.'); return; }
+  if (comment.length > MAX_COMMENT) { alert(`코멘트는 합쳐서 ${MAX_COMMENT}자까지 쓸 수 있어요. (현재 ${comment.length}자)`); return; }
   if (readOnly) { toast('정보 수정은 로그인(익명) 활성화 후 가능해요'); return; }
 
   const patch = { name, cat, menu, comment, tags: selectedTags.slice() };
   const { error } = await dbTry(updateDoc(doc(db, 'places', id), patch));
-  if (error) { alert('수정 실패: ' + error.message); return; }
+  if (error) { alert('수정 실패: ' + dbErrMsg(error)); return; }
 
   Object.assign(p, patch);
   updatePlaceUI(p);
@@ -908,6 +918,7 @@ async function submitAdd() {
   const comment = getCommentLinesValue();
 
   if (!name) { alert('매장명을 입력해주세요.'); return; }
+  if (comment.length > MAX_COMMENT) { alert(`코멘트는 합쳐서 ${MAX_COMMENT}자까지 쓸 수 있어요. (현재 ${comment.length}자)`); return; }
   if (!pickedLat || !pickedLng) { alert('위치를 먼저 선택해주세요.'); return; }
   if (readOnly) { toast('추가는 로그인(익명) 활성화 후 가능해요'); return; }
 
@@ -919,7 +930,7 @@ async function submitAdd() {
   };
 
   const { error } = await dbTry(setDoc(doc(db, 'places', newPlace.id), newPlace));
-  if (error) { alert('추가 실패: ' + error.message); return; }
+  if (error) { alert('추가 실패: ' + dbErrMsg(error)); return; }
 
   upsertLocalPlace(newPlace);
   if (myLoc) computeDistances();
@@ -1082,7 +1093,7 @@ function spinRoulette(pool, picked) {
 function renderRecResult(p) {
   const s = summaries[p.id];
   const ratingHtml = s && s.count > 0
-    ? `<div class="rec-rating">${avgStars(s.average)} ${s.average}점<span class="cnt">(${s.count}명)</span></div>`
+    ? `<div class="rec-rating">${avgStars(s.average)} ${fmtAvg(s.average)}점<span class="cnt">(${s.count}명)</span></div>`
     : `<div class="rec-rating" style="color:var(--muted)">평가 없음</div>`;
   const distHtml = (myLoc && p._dist != null) ? `<div class="rec-dist">📍 내 위치에서 ${fmtDist(p._dist)}</div>` : '';
   const tagsHtml = (p.tags && p.tags.length)
@@ -1639,7 +1650,13 @@ function onPlacesChange(payload) {
   const ev = payload.eventType || payload.type;
   if (ev === 'INSERT' || ev === 'UPDATE') {
     const incoming = normalizePlace(payload.new);
-    if (!incoming) return;
+    if (!incoming) {
+      // 형식이 깨진 문서: 새로고침하면 어차피 목록에서 빠지므로, 수정으로 깨진 경우 로컬 사본도 지워 화면을 일치시킴
+      console.warn('형식이 잘못된 맛집 문서를 건너뜀', payload.new && payload.new.id);
+      const badId = payload.new && payload.new.id;
+      if (ev === 'UPDATE' && badId && places.some(x => x.id === badId)) removePlaceLocal(badId);
+      return;
+    }
     const p = upsertLocalPlace(incoming);   // 병합·저장된 객체 (정렬이 보는 places[] 항목)
     if (myLoc) p._dist = haversine(myLoc.lat, myLoc.lng, p.lat, p.lng);
     if (markerMap[p.id]) updatePlaceUI(p); else addPlaceToUI(p);
@@ -1648,10 +1665,13 @@ function onPlacesChange(payload) {
   } else if (ev === 'DELETE') {
     const id = payload.old && payload.old.id;
     if (!id) return;
-    places = places.filter(x => x.id !== id);
-    removePlaceFromUI(id);
-    updateCountLabel();
+    removePlaceLocal(id);
   }
+}
+function removePlaceLocal(id) {
+  places = places.filter(x => x.id !== id);
+  removePlaceFromUI(id);
+  updateCountLabel();
 }
 
 // payload: { eventType, new:{id,...}, old:{id} } — 별점 문서 변경을 로컬 상태에 반영
@@ -1838,7 +1858,7 @@ window.__matzip = {
   get markerMap(){ return markerMap; },
   jumpToFixed, deleteFixedNow,
   buildIwContent, buildIwElement, onPlacesChange, onRatingsChange, esc, showUpdateBanner,
-  normalizePlace, normalizeFixed, normalizeSummaries, loadCacheData, sortedPlaces
+  normalizePlace, normalizeFixed, normalizeSummaries, loadCacheData, sortedPlaces, dbErrMsg, fmtAvg
 };
 
 init();

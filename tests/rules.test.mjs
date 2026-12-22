@@ -37,6 +37,8 @@ async function seed() {
     const db = ctx.firestore();
     await setDoc(doc(db, 'places/p1'), { ...valid(), id: 'p1' });
     // 옛 문서: menu/comment/tags/added_by/id 없음 — 위치 이동 등 부분 수정이 막히면 안 됨
+    // 옛 문서: 화이트리스트 밖 필드(rating_avg)·숫자 created_at — 이름 수정/위치 이동은 막히면 안 됨
+    await setDoc(doc(db, 'places/extra'), { ...valid(), rating_avg: 4.2, created_at: 1700000000000 });
     await setDoc(doc(db, 'places/legacy'), { name: '옛집', cat: 'rice', lat: 37.5, lng: 127, created_at: '2025-01-01T00:00:00.000Z' });
   });
 }
@@ -63,6 +65,10 @@ await t('lat 범위 밖 거부', () => assertFails(setDoc(doc(anon, 'places/b11'
 await t('lng 범위 밖 거부', () => assertFails(setDoc(doc(anon, 'places/b12'), { ...valid(), lng: -181 })));
 await t('lat이 문자열이면 거부', () => assertFails(setDoc(doc(anon, 'places/b13'), { ...valid(), lat: '37.5' })));
 await t('created_at 없으면 거부', () => { const v = valid(); delete v.created_at; return assertFails(setDoc(doc(anon, 'places/b14'), v)); });
+await t('created_at이 ISO 형식이 아니면 거부', () => assertFails(setDoc(doc(anon, 'places/c1'), { ...valid(), created_at: 'zzzz' })));
+await t('created_at 미래 연도 거부(최신순 고정 장난 방지)', () => assertFails(setDoc(doc(anon, 'places/c2'), { ...valid(), created_at: '9999-12-31T00:00:00.000Z' })));
+await t('created_at ISO(밀리초 없음) 허용', () => assertSucceeds(setDoc(doc(anon, 'places/c3'), { ...valid(), created_at: new Date().toISOString().replace(/\.\d+Z$/, 'Z') })));
+await t('created_at 현재 시각 ISO 허용', () => assertSucceeds(setDoc(doc(anon, 'places/c4'), { ...valid(), created_at: new Date().toISOString() })));
 await t('created_at이 숫자면 거부', () => assertFails(setDoc(doc(anon, 'places/b15'), { ...valid(), created_at: 1 })));
 await t('알 수 없는 필드 거부(화이트리스트)', () => assertFails(setDoc(doc(anon, 'places/b16'), { ...valid(), evil: 'x' })));
 await t('id 필드가 문서 ID와 다르면 거부', () => assertFails(setDoc(doc(anon, 'places/b17'), { ...valid(), id: 'other' })));
@@ -82,6 +88,10 @@ await t('created_at 삭제 거부(목록에서 사라짐 방지)', () => assertF
 await t('created_at 변경 거부', () => assertFails(updateDoc(doc(anon, 'places/p1'), { created_at: '2030-01-01' })));
 await t('added_by 변경 거부', () => assertFails(updateDoc(doc(anon, 'places/p1'), { added_by: '다른사람' })));
 await t('수정 시 알 수 없는 필드 추가 거부', () => assertFails(updateDoc(doc(anon, 'places/p1'), { evil: 'x' })));
+await t('수정 시 id 변경 거부', () => assertFails(updateDoc(doc(anon, 'places/p1'), { id: 'other' })));
+await t('옛 문서(화이트리스트 밖 필드) 이름 수정 허용', () => assertSucceeds(updateDoc(doc(anon, 'places/extra'), { name: '이름만 수정' })));
+await t('옛 문서(화이트리스트 밖 필드) 위치 이동 허용', () => assertSucceeds(updateDoc(doc(anon, 'places/extra'), { lat: 37.6, lng: 127.1 })));
+await t('옛 문서의 화이트리스트 밖 필드 자체는 수정 거부', () => assertFails(updateDoc(doc(anon, 'places/extra'), { rating_avg: 5 })));
 await t('비로그인 수정 거부', () => assertFails(updateDoc(doc(guest, 'places/p1'), { name: 'x' })));
 await t('같은 ID로 덮어쓰기(ID 충돌) 시 created_at이 달라 거부', () => assertFails(setDoc(doc(anon, 'places/p1'), { ...valid(), created_at: '2030-01-01T00:00:00.000Z' })));
 

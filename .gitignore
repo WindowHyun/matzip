@@ -1,2 +1,10 @@
 node_modules/
 tests/node_modules/
+
+# 에뮬레이터 로그, 로컬 비밀 파일(서비스 계정 키·환경변수) — 실수로 커밋되지 않게
+*-debug.log
+.env
+.env.*
+serviceAccount*.json
+*-service-account*.json
+*firebase-adminsdk*.json

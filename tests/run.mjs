@@ -48,8 +48,9 @@ export function getDocs(c){
   const docs = (DATA[c.__col] || []).map(({ id, ...rest }) => ({ id, data: () => rest }));
   return Promise.resolve({ docs, forEach: f => docs.forEach(f) });
 }
-export function setDoc(ref, data){ window.__fbWrites.push({ op:'set', col:ref.__col, id:ref.id, data }); return Promise.resolve(); }
-export function updateDoc(ref, data){ window.__fbWrites.push({ op:'update', col:ref.__col, id:ref.id, data }); return Promise.resolve(); }
+const FAIL = () => Promise.reject(Object.assign(new Error('Missing or insufficient permissions.'), { code:'permission-denied' }));
+export function setDoc(ref, data){ if (window.__fbFail) return FAIL(); window.__fbWrites.push({ op:'set', col:ref.__col, id:ref.id, data }); return Promise.resolve(); }
+export function updateDoc(ref, data){ if (window.__fbFail) return FAIL(); window.__fbWrites.push({ op:'update', col:ref.__col, id:ref.id, data }); return Promise.resolve(); }
 export function deleteDoc(ref){ window.__fbWrites.push({ op:'delete', col:ref.__col, id:ref.id }); return Promise.resolve(); }
 export function onSnapshot(){ return () => {}; }
 `;
@@ -661,6 +662,75 @@ ok('실시간 UPDATE 후 거리 재계산 → 거리순 정렬(데이터)', near
 ok('실시간 UPDATE 후 목록 DOM 순서도 갱신', distChk.domOrder[distChk.domOrder.length - 1] === 'dz' && distChk.domOrder[0] !== 'dz', JSON.stringify(distChk.domOrder));
 await page.evaluate(() => window.__matzip.onPlacesChange({ eventType: 'DELETE', old: { id: 'dz' } }));
 await page.evaluate(() => window.onSortChange('default'));
+
+// X. 별점 평균 표시(소수 첫째 자리 반올림) · 목록 뱃지 갱신 · 저장 실패 롤백
+const fmtChk = await page.evaluate(() => { const f = window.__matzip.fmtAvg; return [f(4.333333333333333), f(4.5), f(4), f(4.25), f(0), f(undefined)]; });
+ok('fmtAvg: 소수 첫째 자리 반올림(4.333…→4.3, 4→4.0)', JSON.stringify(fmtChk) === '["4.3","4.5","4.0","4.3","0.0","0.0"]', JSON.stringify(fmtChk));
+const iw45 = await page.evaluate(() => window.__matzip.buildIwContent(window.__matzip.places.find(p => p.id === 'd1')));
+ok('인포윈도우 평균 라벨 4.5점 (2명)', iw45.includes('4.5점 (2명)'), iw45.match(/iw-avg-label">[^<]*/)?.[0]);
+await page.evaluate(() => window.__matzip.onRatingsChange({ eventType: 'INSERT', new: { id: 'd1_o3', place_id: 'd1', user_id: 'o3', score: 4 }, old: null }));
+const rated = await page.evaluate(() => {
+  const m = window.__matzip, p = m.places.find(x => x.id === 'd1');
+  return { iw: m.buildIwContent(p), badge: document.querySelector('#list .list-item[data-id="d1"] .item-tagbadge')?.textContent };
+});
+ok('평균 4.333… 이 "4.3점 (3명)"으로 표시(긴 소수 없음)', rated.iw.includes('4.3점 (3명)') && !rated.iw.includes('4.333'), rated.iw.match(/iw-avg-label">[^<]*/)?.[0]);
+ok('별점 변경 시 목록의 평균 뱃지도 갱신(4.5→4.3)', rated.badge === '4.3', `badge=${rated.badge}`);
+await page.evaluate(() => window.__matzip.onRatingsChange({ eventType: 'DELETE', new: null, old: { id: 'd1_o3', place_id: 'd1', user_id: 'o3', score: 4 } }));
+
+const iwStarsOn = () => page.evaluate(() => (window.__matzip.buildIwContent(window.__matzip.places.find(p => p.id === 'd1')).match(/class="star on"/g) || []).length);
+await page.evaluate(() => { window.__fbFail = true; });
+const onBefore = await iwStarsOn();
+await page.evaluate(() => window.setRating('d1', 3));
+ok('별점 저장 실패 시 내 별점 롤백', onBefore === 0 && (await iwStarsOn()) === 0, `before=${onBefore} after=${await iwStarsOn()}`);
+await page.evaluate(() => { window.__fbFail = false; });
+await page.evaluate(() => window.setRating('d1', 3));
+ok('별점 저장 성공 시 내 별점 반영', (await iwStarsOn()) === 3);
+
+// 위치 이동 저장 실패 → 좌표 롤백, 성공 → 반영 + 거리 재계산
+const moveTest = async fail => page.evaluate(async fail => {
+  const m = window.__matzip, p = m.places.find(x => x.id === 'd1'), before = { lat: p.lat, lng: p.lng };
+  window.__fbFail = fail;
+  window.startMovePlace('d1');
+  m.markerMap.d1.marker.setPosition(new naver.maps.LatLng(37.6, 127.1));
+  await window.confirmDrag();
+  window.__fbFail = false;
+  const after = m.places.find(x => x.id === 'd1');
+  return { before, after: { lat: after.lat, lng: after.lng }, writes: window.__fbWrites.filter(w => w.op === 'update' && w.id === 'd1' && w.data.lat === 37.6).length };
+}, fail);
+const mvFail = await moveTest(true);
+ok('위치 저장 실패 시 좌표 롤백(쓰기 없음)', mvFail.after.lat === mvFail.before.lat && mvFail.after.lng === mvFail.before.lng && mvFail.writes === 0, JSON.stringify(mvFail));
+const mvOk = await moveTest(false);
+ok('위치 저장 성공 시 좌표 반영', mvOk.after.lat === 37.6 && mvOk.after.lng === 127.1 && mvOk.writes === 1, JSON.stringify(mvOk));
+
+// 깨진 UPDATE가 오면 로컬 사본도 제거(새로고침 때와 같은 결과)
+await page.evaluate(() => window.__matzip.onPlacesChange({ eventType: 'INSERT', new: { id: 'bad-up', name: '곧깨짐', cat: 'rice', lat: 37.55, lng: 126.97 } }));
+const hadIt = await page.evaluate(() => window.__matzip.places.some(p => p.id === 'bad-up') && !!document.querySelector('#list .list-item[data-id="bad-up"]'));
+await page.evaluate(() => window.__matzip.onPlacesChange({ eventType: 'UPDATE', new: { id: 'bad-up', name: '곧깨짐', cat: 'rice', lat: 'oops', lng: null } }));
+const goneNow = await page.evaluate(() => !window.__matzip.places.some(p => p.id === 'bad-up') && !document.querySelector('#list .list-item[data-id="bad-up"]'));
+ok('깨진 UPDATE 수신 시 로컬 사본·목록 항목 제거', hadIt && goneNow, `had=${hadIt} gone=${goneNow}`);
+
+// 입력 길이 제한: 규칙(name 100 / menu 200 / comment 1000)과 맞춤 + 쉬운 오류 메시지
+const lim = await page.evaluate(() => ({
+  name: document.getElementById('f-name').maxLength, menu: document.getElementById('f-menu').maxLength,
+  denied: window.__matzip.dbErrMsg({ code: 'permission-denied', message: 'Missing or insufficient permissions.' }),
+  other: window.__matzip.dbErrMsg({ message: 'network down' })
+}));
+ok('입력창 maxlength(이름 100·메뉴 200)', lim.name === 100 && lim.menu === 200, JSON.stringify(lim));
+ok('권한 거부 오류를 알아보기 쉬운 문구로 변환', lim.denied.includes('허용 범위') && lim.other === 'network down', JSON.stringify(lim));
+let dlgMsg = '';
+page.once('dialog', d => { dlgMsg = d.message(); d.dismiss(); });
+const writesBefore = await page.evaluate(() => window.__fbWrites.length);
+await page.evaluate(() => {
+  document.getElementById('f-name').value = '너무긴코멘트';
+  const wrap = document.getElementById('f-comment-lines');
+  wrap.innerHTML = Array(6).fill('<input class="comment-line-input">').join('');
+  wrap.querySelectorAll('input').forEach(i => { i.value = 'a'.repeat(200); });
+  window.submitAdd();
+});
+await page.waitForTimeout(80);
+const writesAfter = await page.evaluate(() => window.__fbWrites.length);
+ok('코멘트 합계 1000자 초과 시 안내 후 저장 안 함', dlgMsg.includes('1000자') && writesAfter === writesBefore, `dialog="${dlgMsg}" writes ${writesBefore}→${writesAfter}`);
+await page.evaluate(() => { document.getElementById('f-name').value = ''; document.getElementById('f-comment-lines').innerHTML = ''; });
 
 ok('JS 런타임 에러 없음', pageErrors.length === 0, pageErrors.join(' | ').slice(0,200));
 

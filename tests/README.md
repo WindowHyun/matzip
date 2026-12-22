@@ -5,8 +5,8 @@ Playwright 헤드리스 브라우저로 전체 기능을 검증합니다 (네이
 ## 실행 방법
 
 ```bash
-# playwright가 없다면 (1회)
-npm i playwright && npx playwright install chromium
+# 의존성 설치 (1회) — 버전은 tests/package-lock.json으로 고정
+cd tests && npm ci && npx playwright install chromium && cd ..
 
 # 실행 (저장소 어디서든)
 node tests/run.mjs
@@ -27,11 +27,15 @@ UI 폴리시(색 대비·터치 영역 44px·라벨 연결·키보드/시트 접
 ## 보안 규칙 테스트 (Firestore 에뮬레이터)
 
 `tests/rules.test.mjs` — `firestore.rules`를 에뮬레이터에 올려 허용/거부 케이스(필드 화이트리스트·타입·길이·좌표 범위·
-`created_at` 불변·옛 문서 부분 수정 등)를 검증합니다. Java가 필요하며, firebase-tools 14 이상은 JDK 25+를 요구합니다
-(JDK가 더 낮으면 `firebase-tools@13`).
+`created_at` 형식/불변·옛 문서의 부분 수정 등)를 검증합니다. Java(JDK 11+)가 필요합니다.
 
 ```bash
-cd tests && npm i --no-save @firebase/rules-unit-testing firebase && cd ..
-npx firebase-tools emulators:exec --only firestore --project matzip-rules-test "node tests/rules.test.mjs"
+cd tests && npm ci          # 의존성(playwright, firebase-tools 등)은 package-lock.json으로 고정
+npm run test:rules          # 규칙 에뮬레이터 테스트
+npm run test:ui             # 위 'UI 테스트'와 동일 (node run.mjs)
 ```
 
+## CI
+
+PR마다 `.github/workflows/test.yml`이 UI 테스트와 규칙 테스트를 각각 실행합니다.
+(`data-sync.yml`은 main 푸시·일일 스케줄에 라이브 DB 정합성만 검사합니다.)

@@ -25,9 +25,13 @@ firebase deploy --only firestore:rules --project <PROJECT_ID>
 ```
 (`firestore.rules` — places: 공개 읽기/로그인 쓰기, ratings: 공개 읽기/본인 문서만 쓰기)
 
-쓰기는 열어두되 **문서 모양은 규칙이 강제**합니다: 필드 화이트리스트, 필수 필드(`name, cat, lat, lng, created_at`),
-타입·길이·좌표 범위, 수정 시 `id/created_at/added_by` 불변. `menu/comment/tags/added_by`는 옛 문서에 없어도 통과합니다.
-규칙을 바꾸면 `tests/rules.test.mjs`(에뮬레이터)로 확인한 뒤 배포하세요 — 사용법은 `tests/README.md`.
+쓰기는 열어두되 **문서 모양은 규칙이 강제**합니다.
+- **생성**: 필드 화이트리스트, 필수 필드(`name, cat, lat, lng, created_at`), 타입·길이·좌표 범위, `created_at`은 ISO 형식이고 미래 연도 불가
+- **수정**: `name/cat/lat/lng/menu/comment/tags`만 바꿀 수 있고(`id/created_at/added_by` 불변), 최종 값의 타입·길이·좌표를 검증.
+  문서 전체의 화이트리스트는 보지 않아서, 옛 문서에 다른 필드가 있어도 이름 수정·위치 이동은 막히지 않습니다.
+- 길이 제한: `name` 100, `menu` 200, `comment` 1000(앱 입력창의 `maxlength`·합계 검사와 같은 값), `added_by` 50, `tags` 10개
+
+규칙을 바꾸면 `tests/rules.test.mjs`(에뮬레이터)로 확인한 뒤 배포하세요 — 사용법은 `tests/README.md`. PR에서는 CI가 자동 실행합니다.
 
 ## 3. 기존 데이터 이전
 ```bash
