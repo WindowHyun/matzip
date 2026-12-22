@@ -4,18 +4,37 @@ service cloud.firestore {
 
     function signedIn() { return request.auth != null; }
 
+    // 선택 필드: 없으면 통과, 있으면 문자열 + 최대 길이
+    function optStr(d, k, max) { return !(k in d) || (d[k] is string && d[k].size() <= max); }
+
+    // 맛집 문서 모양 강제 (참여는 열어두되 스키마는 규칙이 책임진다)
+    //  - 필드 화이트리스트(그 외 필드 거부), 필수 필드, 타입·길이·좌표 범위
+    //  - 선택 필드(menu/comment/tags/added_by/id)는 옛 문서에 없어도 통과
+    //  - tags 원소 타입은 규칙으로 검사할 수 없어(반복문 없음) 개수만 제한 — 원소는 클라이언트가 정규화
+    function validPlace(d, placeId) {
+      return d.keys().hasOnly(['id', 'name', 'cat', 'lat', 'lng', 'menu', 'comment', 'tags', 'added_by', 'created_at'])
+        && d.keys().hasAll(['name', 'cat', 'lat', 'lng', 'created_at'])
+        && d.name is string && d.name.size() > 0 && d.name.size() <= 100
+        && d.cat in ['noodle', 'rice', 'etc']
+        && d.lat is number && d.lat >= -90 && d.lat <= 90
+        && d.lng is number && d.lng >= -180 && d.lng <= 180
+        && optStr(d, 'menu', 200)
+        && optStr(d, 'comment', 1000)
+        && optStr(d, 'added_by', 50)
+        && (!('tags' in d) || (d.tags is list && d.tags.size() <= 10))
+        && (!('id' in d) || d.id == placeId)
+        // created_at이 없으면 orderBy('created_at') 쿼리에서 문서가 통째로 사라지므로 필수
+        && d.created_at is string && d.created_at.size() > 0 && d.created_at.size() <= 40;
+    }
+
     // 맛집: 누구나 읽기, 로그인(익명 포함)한 사용자만 쓰기
     match /places/{placeId} {
       allow read: if true;
-      allow create: if signedIn()
-        && request.resource.data.name is string
-        && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 100
-        && request.resource.data.cat in ['noodle', 'rice', 'etc']
-        && request.resource.data.lat is number && request.resource.data.lng is number;
+      allow create: if signedIn() && validPlace(request.resource.data, placeId);
+      // 수정 시 id/created_at/added_by는 바꿀 수 없음 (created_at 삭제로 문서가 목록에서 사라지는 것 방지)
       allow update: if signedIn()
-        && request.resource.data.name is string
-        && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 100
-        && request.resource.data.cat in ['noodle', 'rice', 'etc'];
+        && validPlace(request.resource.data, placeId)
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['id', 'created_at', 'added_by']);
       allow delete: if signedIn();
     }
 
@@ -23,10 +42,13 @@ service cloud.firestore {
     match /ratings/{ratingId} {
       allow read: if true;
       allow create, update: if signedIn()
+        && request.resource.data.keys().hasOnly(['place_id', 'user_id', 'score', 'updated_at'])
+        && request.resource.data.keys().hasAll(['place_id', 'user_id', 'score'])
         && ratingId == request.resource.data.place_id + '_' + request.auth.uid
         && request.resource.data.user_id == request.auth.uid
         && request.resource.data.score is int
-        && request.resource.data.score >= 1 && request.resource.data.score <= 5;
+        && request.resource.data.score >= 1 && request.resource.data.score <= 5
+        && optStr(request.resource.data, 'updated_at', 40);
       allow delete: if false;
     }
   }

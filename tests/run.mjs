@@ -585,6 +585,83 @@ ok('검색 결과 없음 안내가 화면 안에 보임', emp.display !== 'none'
 await page.fill('#search-input', '');
 await page.waitForTimeout(300);
 
+// W. 데이터 정규화 (깨진 문서·캐시·백업이 와도 화면이 죽지 않음)
+const normChk = await page.evaluate(() => {
+  const m = window.__matzip;
+  const bad = m.normalizePlace({ name: 5, cat: 'x" onmouseover="y', lat: 37.5, lng: 127, comment: 123, tags: 'solo', menu: { a: 1 }, added_by: null }, 'bad1');
+  return {
+    bad,
+    noCoord: m.normalizePlace({ name: 'a', cat: 'rice', lat: '37.5', lng: 127 }, 'n1'),
+    outOfRange: m.normalizePlace({ name: 'a', cat: 'rice', lat: 999, lng: 127 }, 'n2'),
+    noId: m.normalizePlace({ name: 'a', cat: 'rice', lat: 37, lng: 127 }),
+    tags: m.normalizePlace({ cat: 'rice', lat: 37, lng: 127, tags: ['solo', 5, null, { x: 1 }, 'cheap'] }, 't1').tags,
+    fixed: m.normalizeFixed([null, 5, { id: 'a', name: 'n', lat: 37, lng: 127 }, { id: 'b' }, { id: 'c', lat: 'x', lng: 1 }]),
+    sums: m.normalizeSummaries({ a: { average: 4.5, count: 2 }, b: { average: 'x', count: 1 }, c: null, d: { average: 3, count: 0 } })
+  };
+});
+ok('정규화: 잘못된 타입 필드를 안전한 값으로 교정',
+  normChk.bad && normChk.bad.name === '5' && normChk.bad.cat === 'etc' && normChk.bad.comment === '123' &&
+  Array.isArray(normChk.bad.tags) && normChk.bad.tags.length === 0 && normChk.bad.menu === '' && normChk.bad.added_by === '',
+  JSON.stringify(normChk.bad));
+ok('정규화: 좌표가 숫자가 아니거나 범위 밖이거나 ID가 없으면 제외',
+  normChk.noCoord === null && normChk.outOfRange === null && normChk.noId === null);
+ok('정규화: tags에서 문자열만 남김', JSON.stringify(normChk.tags) === '["solo","cheap"]', JSON.stringify(normChk.tags));
+ok('정규화: 고정 위치/별점 요약의 깨진 항목 제거',
+  normChk.fixed.length === 1 && normChk.fixed[0].id === 'a' && Object.keys(normChk.sums).join() === 'a',
+  JSON.stringify([normChk.fixed.length, Object.keys(normChk.sums)]));
+
+// 깨진 문서가 실시간으로 들어와도 예외 없이 렌더 + 목록/인포윈도우가 정상
+const beforeCount = await page.evaluate(() => window.__matzip.places.length);
+const badRt = await page.evaluate(() => {
+  const m = window.__matzip;
+  m.onPlacesChange({ eventType: 'INSERT', new: { id: 'bad-rt', name: '깨진문서', cat: 'zzz', lat: 37.551, lng: 126.971, comment: 12345, tags: 'solo', menu: 7, added_by: 9 } });
+  m.onPlacesChange({ eventType: 'INSERT', new: { id: 'bad-xy', name: '좌표없음', cat: 'rice', lat: 'x', lng: null } });
+  const p = m.places.find(x => x.id === 'bad-rt');
+  let html = '', err = '';
+  try { html = m.buildIwContent(p); } catch (e) { err = String(e); }
+  return { p, htmlLen: html.length, err, hasXY: m.places.some(x => x.id === 'bad-xy') };
+});
+await page.waitForTimeout(60);
+ok('깨진 문서(comment 숫자/tags 문자열/cat 이상값) 실시간 수신해도 렌더 정상',
+  badRt.p && badRt.p.cat === 'etc' && badRt.p.comment === '12345' && Array.isArray(badRt.p.tags) && badRt.htmlLen > 0 && !badRt.err,
+  JSON.stringify(badRt.err || badRt.p));
+ok('좌표가 깨진 문서는 목록/지도에 추가하지 않음',
+  !badRt.hasXY && (await page.evaluate(() => window.__matzip.places.length)) === beforeCount + 1);
+await page.evaluate(() => window.__matzip.onPlacesChange({ eventType: 'DELETE', old: { id: 'bad-rt' } }));
+
+// 깨진 로컬 캐시·고정 위치가 있어도 다음 방문에 초기화가 죽지 않음
+await page.evaluate(() => {
+  localStorage.setItem('matzip_fixed', JSON.stringify([null, 3, { id: 'f1', name: '내집', lat: 37.5, lng: 127 }]));
+});
+const errBefore = pageErrors.length;
+await page.goto(`${BASE}/index.html`, { waitUntil: 'load' });
+await page.waitForFunction(() => document.querySelectorAll('#list .list-item').length >= 2, { timeout: 8000 });
+const reloaded = await page.evaluate(() => ({ fixed: window.__matzip.fixedList.length, fixedBtns: document.querySelectorAll('#fixed-list .fixed-item').length }));
+ok('깨진 고정 위치(localStorage)가 있어도 앱이 정상 시작', pageErrors.length === errBefore && reloaded.fixed === 1, JSON.stringify(reloaded));
+const cacheChk = await page.evaluate(() => {
+  // 앱이 시작하며 정상 캐시로 덮어쓰므로, 시작 후에 깨진 캐시를 심고 읽어 본다
+  localStorage.setItem('matzip_cache', JSON.stringify({ t: 1,
+    places: [{ id: 'c1', name: '캐시집', cat: 'rice', lat: 37.5, lng: 127, comment: 5, tags: 'x' }, { id: 'c2', name: '좌표없음', lat: 'a', lng: 1 }, null],
+    summaries: { c1: { average: 'bad', count: 1 } } }));
+  const c = window.__matzip.loadCacheData(); return c && { n: c.places.length, comment: c.places[0].comment, tags: c.places[0].tags, sums: Object.keys(c.summaries).length }; });
+ok('깨진 로컬 캐시 정규화(맛집 1건만 통과, 요약은 비움)', cacheChk && cacheChk.n === 1 && cacheChk.comment === '5' && cacheChk.tags.length === 0 && cacheChk.sums === 0, JSON.stringify(cacheChk));
+await page.evaluate(() => { localStorage.removeItem('matzip_cache'); localStorage.removeItem('matzip_fixed'); });
+
+// 실시간 UPDATE로 위치가 바뀌면 거리(_dist)가 재계산되어 거리순 정렬에 반영 (내 위치: 37.5500, 126.9760)
+await page.evaluate(() => window.onSortChange('dist'));
+await page.waitForFunction(() => document.querySelectorAll('#list .item-dist').length >= 2, null, { timeout: 6000 });
+await page.evaluate(() => window.__matzip.onPlacesChange({ eventType: 'INSERT', new: { id: 'dz', name: '거리테스트', cat: 'etc', lat: 37.5501, lng: 126.9761, comment: '', tags: [], menu: '', added_by: 't' } }));
+const nearFirst = await page.evaluate(() => window.__matzip.sortedPlaces().map(p => p.id)[0]);
+await page.evaluate(() => window.__matzip.onPlacesChange({ eventType: 'UPDATE', new: { id: 'dz', name: '거리테스트', cat: 'etc', lat: 37.70, lng: 127.20, comment: '', tags: [], menu: '', added_by: 't' } }));
+const distChk = await page.evaluate(() => {
+  const m = window.__matzip, order = m.sortedPlaces().map(p => p.id);
+  return { order, dist: Math.round(m.places.find(p => p.id === 'dz')._dist), domOrder: [...document.querySelectorAll('#list .list-item')].map(e => e.dataset.id) };
+});
+ok('실시간 UPDATE 후 거리 재계산 → 거리순 정렬(데이터)', nearFirst === 'dz' && distChk.order[distChk.order.length - 1] === 'dz' && distChk.dist > 10000, JSON.stringify(distChk));
+ok('실시간 UPDATE 후 목록 DOM 순서도 갱신', distChk.domOrder[distChk.domOrder.length - 1] === 'dz' && distChk.domOrder[0] !== 'dz', JSON.stringify(distChk.domOrder));
+await page.evaluate(() => window.__matzip.onPlacesChange({ eventType: 'DELETE', old: { id: 'dz' } }));
+await page.evaluate(() => window.onSortChange('default'));
+
 ok('JS 런타임 에러 없음', pageErrors.length === 0, pageErrors.join(' | ').slice(0,200));
 
 await browser.close();

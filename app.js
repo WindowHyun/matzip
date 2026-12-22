@@ -37,6 +37,57 @@ const TAGS = [
 const TAG_LABEL = Object.fromEntries(TAGS.map(t => [t.id, t.label]));
 
 // ─────────────────────────────────────────────
+// 데이터 정규화 — DB·캐시·백업 파일에서 들어온 값은 모양을 믿지 않는다
+// (firestore.rules가 1차로 막지만, 규칙 이전의 옛 문서·로컬 캐시·가져오기 파일까지 방어)
+// ─────────────────────────────────────────────
+const CAT_IDS = ['noodle', 'rice', 'etc'];
+const MAX_TAGS = 10;
+const isNum = v => typeof v === 'number' && Number.isFinite(v);
+// 문자열은 그대로, 숫자·불리언은 문자열로, 그 외(객체·null·undefined)는 빈 문자열
+const toStr = v => typeof v === 'string' ? v : (typeof v === 'number' || typeof v === 'boolean') ? String(v) : '';
+
+// 맛집 문서 → 화면이 안전하게 쓸 수 있는 모양. 좌표·ID가 없으면 지도에 못 그리므로 null(건너뜀)
+function normalizePlace(raw, id) {
+  if (!raw || typeof raw !== 'object') return null;
+  const pid = toStr(id != null ? id : raw.id);
+  if (!pid) return null;
+  if (!isNum(raw.lat) || !isNum(raw.lng) || Math.abs(raw.lat) > 90 || Math.abs(raw.lng) > 180) return null;
+  return {
+    id: pid,
+    name: toStr(raw.name).trim() || '이름 없음',
+    cat: CAT_IDS.includes(raw.cat) ? raw.cat : 'etc',   // class="dot ${cat}" 등에 그대로 들어가므로 화이트리스트
+    lat: raw.lat, lng: raw.lng,
+    menu: toStr(raw.menu),
+    comment: toStr(raw.comment),
+    tags: Array.isArray(raw.tags) ? raw.tags.filter(t => typeof t === 'string').slice(0, MAX_TAGS) : [],
+    added_by: toStr(raw.added_by),
+    created_at: toStr(raw.created_at)
+  };
+}
+function normalizePlaces(list) {
+  if (!Array.isArray(list)) return [];
+  const out = list.map(r => normalizePlace(r)).filter(Boolean);
+  if (out.length !== list.length) console.warn(`맛집 ${list.length - out.length}건은 형식이 잘못되어 건너뜀`);
+  return out;
+}
+// 캐시된 별점 요약: { place_id: { average, count } }
+function normalizeSummaries(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [pid, s] of Object.entries(raw)) {
+    if (s && isNum(s.average) && isNum(s.count) && s.count > 0) out[pid] = { average: s.average, count: s.count };
+  }
+  return out;
+}
+// 고정 위치(내 장소): { id, name, lat, lng } 만 통과
+function normalizeFixed(list) {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter(f => f && typeof f === 'object' && toStr(f.id) && isNum(f.lat) && isNum(f.lng))
+    .map(f => ({ id: toStr(f.id), name: toStr(f.name).trim() || '이름 없음', lat: f.lat, lng: f.lng }));
+}
+
+// ─────────────────────────────────────────────
 // 기본 데이터 (DB 로드 실패 시 폴백)
 // ─────────────────────────────────────────────
 const DEFAULT_PLACES = [
@@ -519,12 +570,14 @@ async function confirmDrag() {
     if (place) {
       place.lat = pos.lat();
       place.lng = pos.lng();
+      if (myLoc) place._dist = haversine(myLoc.lat, myLoc.lng, place.lat, place.lng);
       const { error } = await dbTry(updateDoc(doc(db, 'places', savedId), { lat: place.lat, lng: place.lng }));
       if (error) { toast('위치 저장 실패'); console.error(error); }
       else toast('위치 저장됨 📍');
     }
     stopMove();
     if (place) updatePlaceUI(place);
+    resortList();   // 거리순 정렬이면 이동한 위치 기준으로 순서 갱신
     applyFilter();
     setTimeout(() => { if (savedId) openInfo(savedId); }, 200);
   } else if (isDraggingNew) {
@@ -1193,8 +1246,9 @@ function loadFixed() {
   if (!Array.isArray(arr)) {              // 최초 1회 기본값 시드
     arr = DEFAULT_FIXED.map(f => ({ ...f }));
     localStorage.setItem('matzip_fixed', JSON.stringify(arr));
+    return arr;
   }
-  return arr;
+  return normalizeFixed(arr);             // 깨진 항목이 있어도 초기화가 죽지 않게 걸러냄
 }
 let fixedList = loadFixed();
 function saveFixedList() { localStorage.setItem('matzip_fixed', JSON.stringify(fixedList)); }
@@ -1364,8 +1418,8 @@ async function importData(input) {
   try {
     const j = JSON.parse(await f.text());
     // 개인 데이터만 복원 (맛집 데이터는 DB가 원본)
-    if (Array.isArray(j.favs)) { favs = new Set(j.favs); localStorage.setItem('matzip_favs', JSON.stringify([...favs])); }
-    if (Array.isArray(j.fixed)) { fixedList = j.fixed; saveFixedList(); renderFixed(); }
+    if (Array.isArray(j.favs)) { favs = new Set(j.favs.filter(x => typeof x === 'string')); localStorage.setItem('matzip_favs', JSON.stringify([...favs])); }
+    if (Array.isArray(j.fixed)) { fixedList = normalizeFixed(j.fixed); saveFixedList(); renderFixed(); }
     renderAll();
     toast('가져오기 완료 (찜·가봤어요·고정위치)');
   } catch { toast('가져오기 실패: 파일 형식 오류'); }
@@ -1418,7 +1472,10 @@ function saveCache() {
 function loadCacheData() {
   try {
     const c = JSON.parse(localStorage.getItem('matzip_cache'));
-    if (c && Array.isArray(c.places) && c.places.length) return c;
+    if (c && Array.isArray(c.places)) {
+      const ps = normalizePlaces(c.places);
+      if (ps.length) return { ...c, places: ps, summaries: normalizeSummaries(c.summaries) };
+    }
   } catch (e) {}
   return null;
 }
@@ -1518,16 +1575,19 @@ function onSidebarHeaderClick(e) {
 // ─────────────────────────────────────────────
 // 데이터 로드
 // ─────────────────────────────────────────────
+// places 배열에 실제로 저장된 객체를 돌려준다 (기존 항목은 병합하면서 새 객체가 되므로,
+// _dist 같은 파생값은 입력 p가 아니라 반환값에 붙여야 정렬이 최신 값을 본다)
 function upsertLocalPlace(p) {
   const i = places.findIndex(x => x.id === p.id);
-  if (i >= 0) places[i] = { ...places[i], ...p };
-  else places.push(p);
+  if (i >= 0) { places[i] = { ...places[i], ...p }; return places[i]; }
+  places.push(p);
+  return p;
 }
 
 async function loadPlaces() {
   try {
     const snap = await getDocs(query(collection(db, 'places'), orderBy('created_at', 'asc')));
-    places = snap.docs.map(d => ({ ...d.data(), id: d.id }));
+    places = snap.docs.map(d => normalizePlace(d.data(), d.id)).filter(Boolean);
   } catch (error) {
     console.error('places load error', error);
     if (!places.length) places = JSON.parse(JSON.stringify(DEFAULT_PLACES));
@@ -1578,9 +1638,9 @@ async function loadSummaries() {
 function onPlacesChange(payload) {
   const ev = payload.eventType || payload.type;
   if (ev === 'INSERT' || ev === 'UPDATE') {
-    const p = payload.new;
-    if (!p) return;
-    upsertLocalPlace(p);
+    const incoming = normalizePlace(payload.new);
+    if (!incoming) return;
+    const p = upsertLocalPlace(incoming);   // 병합·저장된 객체 (정렬이 보는 places[] 항목)
     if (myLoc) p._dist = haversine(myLoc.lat, myLoc.lng, p.lat, p.lng);
     if (markerMap[p.id]) updatePlaceUI(p); else addPlaceToUI(p);
     resortList();
@@ -1777,7 +1837,8 @@ window.__matzip = {
   get fixedList(){ return fixedList; },
   get markerMap(){ return markerMap; },
   jumpToFixed, deleteFixedNow,
-  buildIwContent, buildIwElement, onPlacesChange, onRatingsChange, esc, showUpdateBanner
+  buildIwContent, buildIwElement, onPlacesChange, onRatingsChange, esc, showUpdateBanner,
+  normalizePlace, normalizeFixed, normalizeSummaries, loadCacheData, sortedPlaces
 };
 
 init();

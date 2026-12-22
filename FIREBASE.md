@@ -25,6 +25,10 @@ firebase deploy --only firestore:rules --project <PROJECT_ID>
 ```
 (`firestore.rules` — places: 공개 읽기/로그인 쓰기, ratings: 공개 읽기/본인 문서만 쓰기)
 
+쓰기는 열어두되 **문서 모양은 규칙이 강제**합니다: 필드 화이트리스트, 필수 필드(`name, cat, lat, lng, created_at`),
+타입·길이·좌표 범위, 수정 시 `id/created_at/added_by` 불변. `menu/comment/tags/added_by`는 옛 문서에 없어도 통과합니다.
+규칙을 바꾸면 `tests/rules.test.mjs`(에뮬레이터)로 확인한 뒤 배포하세요 — 사용법은 `tests/README.md`.
+
 ## 3. 기존 데이터 이전
 ```bash
 # Supabase에서 내보내기 (places는 공개 읽기 가능)
