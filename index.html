@@ -10,7 +10,7 @@
 
   <!-- 리소스 힌트 (preconnect) -->
   <link rel="preconnect" href="https://oapi.map.naver.com" />
-  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
+  <link rel="preconnect" href="https://www.gstatic.com" crossorigin />   <!-- Firebase SDK -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="preconnect" href="https://firestore.googleapis.com" />
@@ -27,7 +27,7 @@
   <script type="text/javascript" defer
     src="https://oapi.map.naver.com/openapi/v3/maps.js?ncpKeyId=cx4ana6ne2">
   </script>
-  <link rel="stylesheet" href="styles.css?v=7" />
+  <link rel="stylesheet" href="styles.css?v=9" />
 </head>
 <body>
 <div class="app">
@@ -54,10 +54,10 @@
 
   <div class="filters">
     <div class="cat-chips">
-      <button class="filter-btn all active" onclick="filterMarkers('all')">🗂 전체</button>
-      <button class="filter-btn noodle" onclick="filterMarkers('noodle')">🍜 면류</button>
-      <button class="filter-btn rice"   onclick="filterMarkers('rice')">🍚 밥류+a</button>
-      <button class="filter-btn etc"    onclick="filterMarkers('etc')">🎪 기타</button>
+      <button class="filter-btn all active" aria-pressed="true" onclick="filterMarkers('all')">🗂 전체</button>
+      <button class="filter-btn noodle" aria-pressed="false" onclick="filterMarkers('noodle')">🍜 면류</button>
+      <button class="filter-btn rice" aria-pressed="false" onclick="filterMarkers('rice')">🍚 밥류+a</button>
+      <button class="filter-btn etc" aria-pressed="false" onclick="filterMarkers('etc')">🎪 기타</button>
     </div>
     <div class="search-wrap">
       <input id="search-input" type="text" placeholder="매장·메뉴·코멘트 검색" aria-label="맛집 검색" oninput="onSearchInput()" />
@@ -127,19 +127,19 @@
         <button id="pick-confirm-btn" onclick="confirmDrag()" style="background:rgba(255,255,255,.9);border:none;color:#1a1a1a;border-radius:6px;padding:4px 12px;cursor:pointer;font-size:12px;font-weight:700;">✅ 확인</button>
         <button onclick="cancelDrag()" style="background:rgba(255,255,255,.25);border:none;color:#fff;border-radius:6px;padding:4px 10px;cursor:pointer;font-size:12px;margin-left:4px;">✕ 취소</button>
       </div>
-      <div id="toast"></div>
+      <div id="toast" role="status" aria-live="polite"></div>
     </div>
   </div>
 </div>
 
 <!-- 추가 모달 (2단계: 정보 입력 → 위치 선택) -->
 <div class="modal-overlay" id="modal-overlay">
-  <div class="modal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="add-title" tabindex="-1">
     <h2 id="add-title"><span id="add-title-text">🍽 맛집 추가</span> <span class="step-badge" id="add-step-badge">1/2</span></h2>
     <div id="add-step1">
       <div class="form-row">
         <label for="f-name">매장명 *</label>
-        <input id="f-name" autocomplete="off" placeholder="예) 후암 쌀국수" />
+        <input id="f-name" maxlength="100" autocomplete="off" placeholder="예) 후암 쌀국수" />
       </div>
       <div class="form-row">
         <label for="f-cat">카테고리 *</label>
@@ -151,7 +151,7 @@
       </div>
       <div class="form-row">
         <label for="f-menu">메뉴 및 금액</label>
-        <input id="f-menu" autocomplete="off" placeholder="예) 소고기 쌀국수 9,500원" />
+        <input id="f-menu" maxlength="200" autocomplete="off" placeholder="예) 소고기 쌀국수 9,500원" />
       </div>
       <div class="form-row">
         <label id="f-comment-label">코멘트</label>
@@ -175,7 +175,7 @@
       </div>
       <div class="modal-actions">
         <button class="btn-cancel" onclick="prevAddStep()">← 이전</button>
-        <button class="btn-submit" onclick="submitAdd()">추가하기</button>
+        <button class="btn-submit" id="add-submit-btn" onclick="submitAdd()">추가하기</button>
       </div>
     </div>
   </div>
@@ -183,8 +183,8 @@
 
 <!-- 삭제 확인 모달 -->
 <div class="modal-overlay" id="del-overlay">
-  <div class="modal">
-    <h2>🗑 맛집 삭제</h2>
+  <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="del-title" tabindex="-1">
+    <h2 id="del-title">🗑 맛집 삭제</h2>
     <p class="sub">모든 사용자에게서 삭제됩니다.<br>확인을 위해 매장명을 그대로 입력해주세요.</p>
     <div class="form-row">
       <label for="del-input">매장명: <b id="del-name"></b></label>
@@ -199,8 +199,8 @@
 
 <!-- 추천 모달 -->
 <div class="modal-overlay" id="rec-overlay">
-  <div class="modal">
-    <h2>🎲 오늘 뭐 먹지?</h2>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="rec-title" tabindex="-1">
+    <h2 id="rec-title">🎲 오늘 뭐 먹지?</h2>
     <p class="sub">카테고리를 고르면 룰렛이 주르르륵 돌아갑니다. (별점 높은 곳일수록 확률 ↑)</p>
     <div class="rec-cats">
       <button class="rec-cat active" data-cat="all"    onclick="recommendByCat('all')">🗂 전체</button>
@@ -229,8 +229,8 @@
 
 <!-- 닉네임 모달 -->
 <div class="modal-overlay" id="nick-overlay">
-  <div class="modal">
-    <h2>👤 닉네임 설정</h2>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="nick-title" tabindex="-1">
+    <h2 id="nick-title">👤 닉네임 설정</h2>
     <p class="sub">맛집 추가·별점에 닉네임이 함께 기록됩니다.</p>
     <div class="form-row">
       <label for="f-nick">닉네임 *</label>
@@ -244,6 +244,16 @@
   </div>
 </div>
 
-<script type="module" src="app.js?v=7"></script>
+<script type="module" src="app.js?v=9"></script>
+<!-- 로딩이 15초 넘게 끝나지 않으면(스크립트/네트워크 장애) 무한 로딩 대신 안내 + 다시 시도 -->
+<script>
+setTimeout(function () {
+  var l = document.getElementById('loading');
+  if (l && l.style.display !== 'none' && !window.__matzipReady) {
+    l.innerHTML = '<div class="loading-bowl">🍜</div><div>불러오지 못했어요. 네트워크를 확인해 주세요.</div>' +
+      '<button type="button" class="btn-submit" style="margin-top:12px" onclick="location.reload()">다시 시도</button>';
+  }
+}, 15000);
+</script>
 </body>
 </html>

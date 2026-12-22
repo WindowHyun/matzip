@@ -1,0 +1,16 @@
+{
+  "name": "matzip-tests",
+  "private": true,
+  "description": "UI(Playwright) 및 Firestore 보안 규칙(에뮬레이터) 테스트 — 버전 고정용",
+  "type": "module",
+  "scripts": {
+    "test:ui": "node run.mjs",
+    "test:rules": "firebase emulators:exec --config ../firebase.json --only firestore --project matzip-rules-test \"node rules.test.mjs\""
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "5.0.2",
+    "firebase": "12.19.0",
+    "firebase-tools": "13.35.1",
+    "playwright": "1.63.0"
+  }
+}

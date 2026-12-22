@@ -1,0 +1,46 @@
+name: 테스트 (PR)
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  ui:
+    name: UI 테스트 (Playwright)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tests/package-lock.json
+      - name: 의존성 설치
+        run: npm ci
+        working-directory: tests
+      - name: Chromium 설치
+        run: npx playwright install --with-deps chromium
+        working-directory: tests
+      - name: UI 테스트 실행 (네이버 지도·Firebase는 모킹)
+        run: node tests/run.mjs
+
+  rules:
+    name: Firestore 규칙 테스트 (에뮬레이터)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tests/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17   # firebase-tools 13은 JDK 11+ 필요
+      - name: 의존성 설치
+        run: npm ci
+        working-directory: tests
+      - name: 규칙 테스트 실행
+        run: npm run test:rules
+        working-directory: tests

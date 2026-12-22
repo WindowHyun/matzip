@@ -4,18 +4,47 @@ service cloud.firestore {
 
     function signedIn() { return request.auth != null; }
 
+    // 선택 필드: 없으면 통과, 있으면 문자열 + 최대 길이
+    function optStr(d, k, max) { return !(k in d) || (d[k] is string && d[k].size() <= max); }
+
+    // 맛집 필드 검증 (타입·길이·좌표 범위) — 생성/수정 모두 "병합된 최종 문서"에 적용
+    //  - 선택 필드(menu/comment/tags/added_by)는 옛 문서에 없어도 통과
+    //  - tags 원소 타입은 규칙으로 검사할 수 없어(반복문 없음) 개수만 제한 — 원소는 클라이언트가 정규화
+    function validFields(d) {
+      return d.name is string && d.name.size() > 0 && d.name.size() <= 100
+        && d.cat in ['noodle', 'rice', 'etc']
+        && d.lat is number && d.lat >= -90 && d.lat <= 90
+        && d.lng is number && d.lng >= -180 && d.lng <= 180
+        && optStr(d, 'menu', 200)
+        && optStr(d, 'comment', 1000)
+        && optStr(d, 'added_by', 50)
+        && optStr(d, 'updated_at', 40)   // 편집 충돌 감지용 타임스탬프(ISO 문자열)
+        && (!('tags' in d) || (d.tags is list && d.tags.size() <= 10));
+    }
+
+    // 생성: 필드 화이트리스트 + 필수 필드 + created_at 형식
+    //  - created_at이 없으면 orderBy('created_at') 쿼리에서 문서가 통째로 사라지므로 필수
+    //  - ISO 형식(toISOString)만 허용하고, 미래 연도는 거부 — '9999' 같은 값으로 최신순 맨 위를 고정하는 장난 방지
+    function validNewPlace(d, placeId) {
+      return d.keys().hasOnly(['id', 'name', 'cat', 'lat', 'lng', 'menu', 'comment', 'tags', 'added_by', 'created_at', 'updated_at'])
+        && d.keys().hasAll(['name', 'cat', 'lat', 'lng', 'created_at'])
+        && validFields(d)
+        && (!('id' in d) || d.id == placeId)
+        && d.created_at is string
+        && d.created_at.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?Z$')
+        && int(d.created_at.split('-')[0]) <= request.time.year();
+    }
+
     // 맛집: 누구나 읽기, 로그인(익명 포함)한 사용자만 쓰기
     match /places/{placeId} {
       allow read: if true;
-      allow create: if signedIn()
-        && request.resource.data.name is string
-        && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 100
-        && request.resource.data.cat in ['noodle', 'rice', 'etc']
-        && request.resource.data.lat is number && request.resource.data.lng is number;
+      allow create: if signedIn() && validNewPlace(request.resource.data, placeId);
+      // 수정: 바꿀 수 있는 필드만 허용(id/created_at/added_by 불변, 알 수 없는 필드 추가 금지) + 최종 값 검증.
+      // 문서 전체의 hasOnly/hasAll은 보지 않는다 → 옛 문서에 화이트리스트 밖 필드가 있어도 이름 수정·위치 이동은 막히지 않음
       allow update: if signedIn()
-        && request.resource.data.name is string
-        && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 100
-        && request.resource.data.cat in ['noodle', 'rice', 'etc'];
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['name', 'cat', 'lat', 'lng', 'menu', 'comment', 'tags', 'updated_at'])
+        && validFields(request.resource.data);
       allow delete: if signedIn();
     }
 
@@ -23,10 +52,13 @@ service cloud.firestore {
     match /ratings/{ratingId} {
       allow read: if true;
       allow create, update: if signedIn()
+        && request.resource.data.keys().hasOnly(['place_id', 'user_id', 'score', 'updated_at'])
+        && request.resource.data.keys().hasAll(['place_id', 'user_id', 'score'])
         && ratingId == request.resource.data.place_id + '_' + request.auth.uid
         && request.resource.data.user_id == request.auth.uid
         && request.resource.data.score is int
-        && request.resource.data.score >= 1 && request.resource.data.score <= 5;
+        && request.resource.data.score >= 1 && request.resource.data.score <= 5
+        && optStr(request.resource.data, 'updated_at', 40);
       allow delete: if false;
     }
   }
